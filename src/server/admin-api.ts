@@ -66,6 +66,8 @@ import { normalizeOrigin } from './public-setup.ts';
 import { SecretStore } from '../control-plane/secrets.ts';
 import type { ScmConnection } from '../scm/types.ts';
 import { GitLabClient } from '../scm/gitlab/client.ts';
+import { RunResolutionError } from '../observability/run-resolver.ts';
+import { buildTraceProjection, listTraceRuns } from '../observability/trace-projection.ts';
 
 const ADMIN_COOKIE = 'patchpaw_admin_session';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -341,7 +343,12 @@ function sendError(reply: FastifyReply, error: unknown, id: string) {
   let field: string | undefined;
   let details: Record<string, string | number | boolean | null> | undefined;
   if (error instanceof AdminApiError) ({ status, code, message, field, details } = error);
-  else if (error instanceof ControlPlaneError) {
+  else if (error instanceof RunResolutionError) {
+    message = error.message;
+    if (error.code === 'run_not_found') { status = 404; code = 'not_found'; }
+    else if (error.code === 'invalid_run_id' || error.code === 'invalid_target') { status = 400; code = 'invalid_payload'; }
+    else { status = 422; code = 'invalid_payload'; }
+  } else if (error instanceof ControlPlaneError) {
     code = error.code;
     message = error.message;
     field = error.field;
@@ -1024,5 +1031,34 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
     const profile = await getConversationProfile(store, repository.id);
     if (!profile) throw new ControlPlaneError('not_found', 'Conversation Profile was not found.', 'conversation_profile');
     return effectiveDto(store, await resolveEffectiveConfiguration(store, { kind: 'conversation', repositoryId: repository.id, profileId: profile.id, executionId: `admin-${randomUUID()}` }));
+  }));
+
+  // Read-only local observability projections (reuses PATCHPAW_HOME/runs/* directly; no external SCM calls).
+  app.get('/api/admin/runs', { preHandler: guarded() }, withRoute(async request => {
+    const repo = queryValue(request, 'repo');
+    const rawLimit = queryValue(request, 'limit');
+    const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 300)) {
+      throw new AdminApiError('invalid_payload', 'limit must be an integer between 1 and 300.', 422, 'limit');
+    }
+    return listTraceRuns(config.root, { ...(repo ? { repo } : {}), ...(limit !== undefined ? { limit } : {}) });
+  }));
+  app.get('/api/admin/runs/resolve', { preHandler: guarded() }, withRoute(async request => {
+    const q = queryValue(request, 'q');
+    const repo = queryValue(request, 'repo');
+    const rawPr = queryValue(request, 'pr');
+    if (q !== undefined) return buildTraceProjection(config.root, { query: q });
+    if (repo !== undefined && rawPr !== undefined) {
+      const changeNumber = Number(rawPr);
+      if (!Number.isSafeInteger(changeNumber) || changeNumber < 1) {
+        throw new AdminApiError('invalid_payload', 'pr must be a positive integer.', 422, 'pr');
+      }
+      return buildTraceProjection(config.root, { repo, changeNumber });
+    }
+    throw new AdminApiError('invalid_payload', 'Provide ?q=<runId or repo#pr> or ?repo=<owner/repo>&pr=<number>.', 400);
+  }));
+  app.get('/api/admin/runs/:runId/trace', { preHandler: guarded() }, withRoute(async request => {
+    const runId = String((request.params as Record<string, string>).runId ?? '');
+    return buildTraceProjection(config.root, { runId });
   }));
 }
