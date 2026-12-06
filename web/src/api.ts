@@ -2,6 +2,8 @@ export type ProviderType = 'zhipu' | 'deepseek' | 'openrouter' | 'kimi' | 'qwen'
 export type ExecutionType = 'custom' | 'review' | 'repair' | 'ci' | 'conflict';
 export type Permission = 'read_only' | 'read_write' | 'read_write_approval';
 export type BindingKind = 'main' | 'common' | 'auxiliary';
+export type WorkflowTriggerType = 'pr_opened' | 'pr_synchronized' | 'pr_labeled' | 'ci_failed' | 'pr_conflicted';
+export type AutomationTriggerStatus = 'pending_check' | 'queued' | 'running' | 'dispatched' | 'skipped' | 'failed';
 
 export interface Repository {
   id: string;
@@ -142,6 +144,78 @@ export interface ConversationProfile {
   revision: number;
   prompt_bindings: PromptBinding[];
   skill_bindings: SkillBinding[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowRuleFilters {
+  ignore_draft: boolean;
+  ignore_bot_authors: boolean;
+  exclude_authors: string[];
+  base_branches: string[];
+  require_labels: string[];
+  exclude_labels: string[];
+  allow_fork_pr: boolean;
+}
+
+export interface WorkflowRuleGuardrails {
+  max_runs_per_pr: number | null;
+  cooldown_seconds: number;
+  trigger_on_bot_push: boolean;
+}
+
+export interface WorkflowRule {
+  id: string;
+  repository_id: string;
+  repository_full_name: string | null;
+  repository_display_name: string | null;
+  slug: string;
+  display_name: string;
+  description: string;
+  trigger_type: WorkflowTriggerType;
+  command_id: string;
+  command_slash_name: string | null;
+  command_display_name: string | null;
+  command_permission: Permission | null;
+  command_execution_type: ExecutionType | null;
+  command_enabled: boolean;
+  enabled: boolean;
+  filters: WorkflowRuleFilters;
+  guardrails: WorkflowRuleGuardrails;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowOverview {
+  repositories: Array<{ repository: Repository; rules: WorkflowRule[] }>;
+  rules: WorkflowRule[];
+}
+
+export interface AutomationTrigger {
+  id: number;
+  trigger_id: string;
+  repo: string;
+  repository_id: string;
+  pr_number: number;
+  rule_id: string;
+  rule_slug: string;
+  rule_display_name: string;
+  trigger_type: WorkflowTriggerType;
+  command_id: string;
+  command_slash_name: string;
+  head_sha: string | null;
+  base_sha: string | null;
+  status: AutomationTriggerStatus;
+  skip_reason: string | null;
+  run_id: string | null;
+  attempt_count: number;
+  summary: string | null;
+  pr_title: string | null;
+  pr_html_url: string | null;
+  pr_author: string | null;
+  base_ref: string | null;
+  source_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -288,6 +362,21 @@ export const adminApi = {
   profile: (repo: string) => request<ConversationProfile>(`/api/admin/repositories/${encodedRepo(repo)}/conversation-profile`),
   saveProfile: (repo: string, profile: ConversationProfile, body: ProfilePayload) => request<ConversationProfile>(`/api/admin/repositories/${encodedRepo(repo)}/conversation-profile`, { method: 'PUT', body: JSON.stringify({ ...body, expected_revision: profile.revision }) }),
   effectiveProfile: (repo: string) => request<EffectiveConfiguration>(`/api/admin/repositories/${encodedRepo(repo)}/conversation-profile/effective`),
+  repositoryWorkflows: (repo: string) => request<WorkflowRule[]>(`/api/admin/repositories/${encodedRepo(repo)}/workflows`),
+  createRepositoryWorkflow: (repo: string, body: WorkflowRulePayload) => request<WorkflowRule>(`/api/admin/repositories/${encodedRepo(repo)}/workflows`, json(body)),
+  updateRepositoryWorkflow: (repo: string, rule: WorkflowRule, body: Partial<WorkflowRulePayload>) => request<WorkflowRule>(`/api/admin/repositories/${encodedRepo(repo)}/workflows/${rule.id}`, patch({ ...body, expected_revision: rule.revision })),
+  deleteRepositoryWorkflow: (repo: string, rule: WorkflowRule) => request<{ deleted: boolean }>(revisionQuery(`/api/admin/repositories/${encodedRepo(repo)}/workflows/${rule.id}`, rule.revision), { method: 'DELETE' }),
+  workflowsOverview: () => request<WorkflowOverview>('/api/admin/workflows'),
+  workflowTriggers: (options?: { repo?: string; repository_id?: string; rule_id?: string; status?: AutomationTriggerStatus; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (options?.repo) params.set('repo', options.repo);
+    if (options?.repository_id) params.set('repository_id', options.repository_id);
+    if (options?.rule_id) params.set('rule_id', options.rule_id);
+    if (options?.status) params.set('status', options.status);
+    if (options?.limit) params.set('limit', String(options.limit));
+    const qs = params.toString();
+    return request<AutomationTrigger[]>(`/api/admin/workflows/triggers${qs ? `?${qs}` : ''}`);
+  },
   runs: (options?: { repo?: string; limit?: number }) => {
     const params = new URLSearchParams();
     if (options?.repo) params.set('repo', options.repo);
@@ -512,4 +601,14 @@ export interface ProfilePayload {
   enabled: boolean;
   prompt_bindings: PromptBinding[];
   skill_bindings: SkillBinding[];
+}
+export interface WorkflowRulePayload {
+  slug: string;
+  display_name: string;
+  description?: string;
+  trigger_type: WorkflowTriggerType;
+  command_id: string;
+  enabled?: boolean;
+  filters?: Partial<WorkflowRuleFilters>;
+  guardrails?: Partial<WorkflowRuleGuardrails>;
 }

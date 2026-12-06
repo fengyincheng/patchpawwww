@@ -27,9 +27,10 @@ import {
 } from './api.js';
 import { I18nProvider, useI18n, type MessageKey } from './i18n.js';
 import { TraceStudio } from './TraceStudio.js';
+import { GlobalWorkflowOverview, RepoWorkflowStudio } from './WorkflowStudio.js';
 
 type Section = 'repositories' | 'traces' | 'public-prompts' | 'public-skills' | 'models' | 'workflow' | 'settings';
-type RepoTab = 'overview' | 'prompts' | 'skills' | 'commands' | 'conversation';
+type RepoTab = 'overview' | 'prompts' | 'skills' | 'commands' | 'conversation' | 'workflow';
 type Route = { section: Section; repo?: string; tab?: RepoTab; runId?: string };
 type Theme = 'light' | 'dark';
 type Tone = 'accent' | 'sage' | 'slate' | 'ochre' | 'plum' | 'danger' | 'neutral';
@@ -104,7 +105,7 @@ function parseRoute(): Route {
     return {
       section: 'repositories',
       repo,
-      tab: tab && ['overview', 'prompts', 'skills', 'commands', 'conversation'].includes(tab) ? tab : 'commands',
+      tab: tab && ['overview', 'prompts', 'skills', 'commands', 'conversation', 'workflow'].includes(tab) ? tab : 'commands',
     };
   }
   if (parts[0] === 'traces') {
@@ -783,7 +784,7 @@ function Console({
     { href: '/public-prompts', active: route.section === 'public-prompts', icon: 'file', label: t('publicPrompts') },
     { href: '/public-skills', active: route.section === 'public-skills', icon: 'spark', label: t('publicSkills') },
     { href: '/models', active: route.section === 'models', icon: 'cube', label: t('models') },
-    { href: '/workflow', active: route.section === 'workflow', icon: 'workflow', label: t('workflow'), tag: 'P1' },
+    { href: '/workflow', active: route.section === 'workflow', icon: 'workflow', label: t('workflow') },
     { href: '/settings', active: route.section === 'settings', icon: 'gear', label: t('settings') },
   ];
 
@@ -976,7 +977,11 @@ function Console({
         ) : route.section === 'models' ? (
           <ModelsPage onToast={setToast} />
         ) : route.section === 'workflow' ? (
-          <WorkflowPage firstRepoId={repositories[0]?.id} onOpenRepo={goRepo} />
+          <GlobalWorkflowOverview
+            onOpenRepo={goRepo}
+            onOpenTrace={runId => go(`/traces/${encodeURIComponent(runId)}`)}
+            onToast={setToast}
+          />
         ) : (
           <SettingsPage session={session} setup={setup} theme={theme} setTheme={setTheme} onLogout={onLogout} />
         )}
@@ -1258,6 +1263,7 @@ function RepositoryPage({
 
   const tabs: Array<[RepoTab, string]> = [
     ['commands', t('commandStudio')],
+    ['workflow', t('workflow')],
     ['prompts', t('repositoryPrompts')],
     ['skills', t('repositorySkills')],
     ['conversation', t('conversationProfile')],
@@ -1301,6 +1307,14 @@ function RepositoryPage({
       {tab === 'prompts' && <AssetLibrary kind="prompt" scope="repository" repo={repoKey} repository={current} onToast={onToast} />}
       {tab === 'skills' && <AssetLibrary kind="skill" scope="repository" repo={repoKey} repository={current} onToast={onToast} />}
       {tab === 'commands' && <CommandStudio repo={repoKey} onToast={onToast} />}
+      {tab === 'workflow' && (
+        <RepoWorkflowStudio
+          repo={repoKey}
+          repository={current}
+          onToast={onToast}
+          onOpenTrace={runId => go(`/traces/${encodeURIComponent(runId)}`)}
+        />
+      )}
       {tab === 'conversation' && <ConversationProfilePage repo={repoKey} onToast={onToast} />}
     </>
   );
@@ -3568,80 +3582,6 @@ function ConversationProfilePage({ repo, onToast }: { repo: string; onToast: (me
         </div>
       </form>
     </section>
-  );
-}
-
-function WorkflowPage({
-  firstRepoId,
-  onOpenRepo,
-}: {
-  firstRepoId?: string;
-  onOpenRepo: (repo: string, tab?: RepoTab) => void;
-}) {
-  const { t } = useI18n();
-  return (
-    <>
-      <div className="page-head">
-        <div>
-          <h1>{t('workflow')}</h1>
-          <p>{t('workflowDescription')}</p>
-        </div>
-      </div>
-
-      <section className="card" style={{ maxWidth: 960 }}>
-        <div className="card-head">
-          <div>
-            <h2>{t('workflowsNotEnabled')}</h2>
-            <p>{t('workflowBody')}</p>
-          </div>
-          <StatusChip tone="ochre">{t('p1Planned')}</StatusChip>
-        </div>
-        <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-          <div className="flow-stage" style={{ padding: 18 }}>
-            <div className="flow-track" style={{ minWidth: 660 }}>
-              <div className="flow-node tone-accent active-ring">
-                <span className="flow-node-title">{t('promptTriggerStep')}</span>
-                <span className="flow-node-sub mono">/review · /repair · /ci</span>
-                <div className="flow-node-foot">
-                  <span>{t('p0Ready')}</span>
-                </div>
-              </div>
-              <span className="flow-connector" />
-              <div className="flow-node tone-slate">
-                <span className="flow-node-title">{t('resolverSnapshotStep')}</span>
-                <span className="flow-node-sub">{t('modelAndStackLocked')}</span>
-                <div className="flow-node-foot">
-                  <span className="mono">SHA-256</span>
-                </div>
-              </div>
-              <span className="flow-connector" />
-              <div className="flow-node tone-sage">
-                <span className="flow-node-title">{t('harnessExecutionStep')}</span>
-                <span className="flow-node-sub">{t('readApproveWriteback')}</span>
-                <div className="flow-node-foot">
-                  <span>{t('enforced')}</span>
-                </div>
-              </div>
-              <span className="flow-connector" />
-              <div className="flow-node tone-ochre dashed">
-                <span className="flow-node-title">{t('multiStageStep')}</span>
-                <span className="flow-node-sub">{t('multiStageSub')}</span>
-                <div className="flow-node-foot">
-                  <span>{t('p1Planning')}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-          {firstRepoId && (
-            <div>
-              <Button variant="secondary" icon="arrow" onClick={() => onOpenRepo(firstRepoId, 'commands')}>
-                {t('goCommandStudio')}
-              </Button>
-            </div>
-          )}
-        </div>
-      </section>
-    </>
   );
 }
 
