@@ -288,7 +288,207 @@ export const adminApi = {
   profile: (repo: string) => request<ConversationProfile>(`/api/admin/repositories/${encodedRepo(repo)}/conversation-profile`),
   saveProfile: (repo: string, profile: ConversationProfile, body: ProfilePayload) => request<ConversationProfile>(`/api/admin/repositories/${encodedRepo(repo)}/conversation-profile`, { method: 'PUT', body: JSON.stringify({ ...body, expected_revision: profile.revision }) }),
   effectiveProfile: (repo: string) => request<EffectiveConfiguration>(`/api/admin/repositories/${encodedRepo(repo)}/conversation-profile/effective`),
+  runs: (options?: { repo?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (options?.repo) params.set('repo', options.repo);
+    if (options?.limit) params.set('limit', String(options.limit));
+    const qs = params.toString();
+    return request<TraceRunListItem[]>(`/api/admin/runs${qs ? `?${qs}` : ''}`);
+  },
+  runTrace: (runId: string) => request<TraceProjection>(`/api/admin/runs/${encodeURIComponent(runId)}/trace`),
+  resolveRunTrace: (query: string) => request<TraceProjection>(`/api/admin/runs/resolve?q=${encodeURIComponent(query)}`),
 };
+
+export type TraceCardKind =
+  | 'run'
+  | 'workspace'
+  | 'ci'
+  | 'model'
+  | 'tool'
+  | 'validation'
+  | 'git'
+  | 'publication'
+  | 'human'
+  | 'error';
+
+export type TraceStatus = 'succeeded' | 'awaiting_approval' | 'needs_human' | 'failed' | 'running' | 'paused' | 'unknown';
+
+export interface TraceRunListItem {
+  run_id: string;
+  repo: string | null;
+  pr_number: number | null;
+  command: string | null;
+  model: string | null;
+  provider: string | null;
+  status: TraceStatus;
+  raw_status: string;
+  started_at: string | null;
+  duration_ms: number | null;
+  execution_id: number | null;
+  request_author: string | null;
+  entry: string | null;
+}
+
+export interface TraceTokenStats {
+  total: number;
+  input: number;
+  cache_hit: number;
+  cache_miss: number;
+  output: number;
+  reasoning: number;
+  text: number;
+  peak_input: number | null;
+  output_budget: number | null;
+  usage_complete: boolean;
+}
+
+export interface TraceTimingSegment {
+  key: string;
+  label: string;
+  ms: number;
+  tone: 'accent' | 'sand' | 'sage' | 'ochre' | 'slate' | 'danger' | 'plum';
+}
+
+export interface TraceContextSlot {
+  label: string;
+  kind: 'prompt' | 'skill' | 'seed' | 'request';
+  bytes: number;
+  tone: 'accent' | 'plum' | 'slate' | 'ochre' | 'sage' | 'sand';
+}
+
+export interface TraceCard {
+  id: string;
+  parent_id: string | null;
+  kind: TraceCardKind;
+  title: string;
+  highlight: string;
+  status: TraceStatus;
+  raw_status: string;
+  offset_ms: number;
+  duration_ms: number;
+  stack_count?: number;
+  source_events: string[];
+  model?: string | null;
+  provider?: string | null;
+  http_status?: number | null;
+  finish_reason?: string | null;
+  retries?: number;
+  body_chars?: number | null;
+  output_budget?: number | null;
+  tokens?: {
+    total: number;
+    input: number;
+    cache_hit: number;
+    cache_miss: number;
+    output: number;
+    reasoning: number;
+    text: number;
+  };
+  reasoning?: string | null;
+  invocations?: string[];
+  tool_name?: string | null;
+  args?: unknown;
+  args_chars?: number | null;
+  result_chars?: number | null;
+  exit_code?: number | null;
+  truncated?: boolean;
+  sha256?: string | null;
+  error?: string | null;
+  input_excerpt?: string | null;
+  output_excerpt?: string | null;
+  detail?: Record<string, unknown>;
+  children?: TraceCard[];
+}
+
+export interface TraceRawEventItem {
+  id: string;
+  index: number;
+  time: string;
+  offset_ms: number;
+  kind: string;
+  title: string;
+  source_event: string;
+  status: string | null;
+  duration_ms: number | null;
+  detail_summary: string;
+  card_id: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface TracePublicationRecord {
+  purpose: string;
+  artifacts: string[];
+  status?: string;
+  state: 'delivered' | 'blocked' | 'pending' | 'stale' | 'unknown';
+  classification: 'delivered' | 'retryable' | 'permanent' | 'stale' | 'unknown';
+  deliveryId?: string;
+  remoteId?: number;
+  remoteUrl?: string;
+  publishedAt?: string;
+  httpStatus?: number | null;
+  errorMessage?: string | null;
+}
+
+export interface TraceProjection {
+  schema_version: 'patchpaw.trace-projection.v1';
+  run: {
+    run_id: string;
+    repo: string | null;
+    pr_number: number | null;
+    command: string | null;
+    permission: string | null;
+    execution_id: number | null;
+    worker: 'idle' | 'running' | 'interrupted' | 'unknown';
+    status: TraceStatus;
+    raw_status: string;
+    current_activity: string;
+    provider: string | null;
+    model: string | null;
+    started_at: string | null;
+    last_event_at: string | null;
+    request_author: string | null;
+    entry: string | null;
+    base_ref: string | null;
+    base_tip_sha: string | null;
+    initial_head_sha: string | null;
+    final_head_sha: string | null;
+    snapshot_sha256: string | null;
+    duration_ms: number | null;
+    extent_ms: number;
+    malformed_lines: number;
+  };
+  metrics: {
+    raw_event_count: number;
+    model_calls: number;
+    attempts: number;
+    retries: number;
+    tool_calls: number;
+    tool_errors: number;
+    errors: number;
+    git_calls: number;
+    validations: number;
+    ci_polls: number;
+    commits: number;
+    pushes: number;
+    remote_confirmations: number;
+    budget_status: 'normal' | 'warning' | 'critical' | 'exhausted';
+  };
+  tokens: TraceTokenStats;
+  timing_breakdown: TraceTimingSegment[];
+  context_slots: TraceContextSlot[];
+  skills: Array<{ name: string; revision?: number | null }>;
+  tool_summary: Array<{ name: string; count: number; errors: number }>;
+  publication: {
+    records: TracePublicationRecord[];
+    primary: TracePublicationRecord | null;
+    blocked_without_delivery: boolean;
+    any_delivered: boolean;
+    plan_id: string | null;
+    result_body_excerpt: string | null;
+  };
+  cards: TraceCard[];
+  raw_events: TraceRawEventItem[];
+}
 
 export interface PromptPayload { slug: string; title: string; role?: string | null; content: string; enabled?: boolean }
 export interface SkillPayload { slug: string; title: string; description?: string; content: string; enabled?: boolean }

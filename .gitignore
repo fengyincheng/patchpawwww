@@ -17,6 +17,8 @@ var/
 
 # 内部交接/返工文档：不进公开仓库
 docs/*HANDOFF*.md
+# 本地交互样稿 HTML：仅本地保留，不进公开仓库
+docs/*-prototype.html
 # 以下两份原已提交并推送，现改为仅内部保留（本地文件保留，不再跟踪）
 docs/GITLAB-IMPLEMENTATION-PLAN.md
 docs/GITLAB-IMPLEMENTATION-PROGRESS.md
