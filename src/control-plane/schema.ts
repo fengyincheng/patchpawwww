@@ -1,7 +1,7 @@
 import type { Client } from '@libsql/client';
 
-export const CONTROL_PLANE_SCHEMA_VERSION = '4';
-export const CONTROL_PLANE_MIGRATION_VERSION = 4;
+export const CONTROL_PLANE_SCHEMA_VERSION = '5';
+export const CONTROL_PLANE_MIGRATION_VERSION = 5;
 
 /**
  * The control plane has its own schema and lifecycle. It deliberately does not
@@ -219,6 +219,27 @@ CREATE TABLE IF NOT EXISTS bootstrap_markers (
 CREATE UNIQUE INDEX IF NOT EXISTS bootstrap_marker_scope_key
   ON bootstrap_markers(COALESCE(repository_id, ''), seed_key);
 CREATE INDEX IF NOT EXISTS bootstrap_marker_resource ON bootstrap_markers(resource_kind, resource_id);
+
+CREATE TABLE IF NOT EXISTS workflow_rules (
+  id TEXT PRIMARY KEY,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  slug TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL CHECK (trigger_type IN ('pr_opened', 'pr_synchronized', 'pr_labeled', 'ci_failed', 'pr_conflicted')),
+  command_id TEXT NOT NULL REFERENCES commands(id) ON DELETE RESTRICT,
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  filters_json TEXT NOT NULL DEFAULT '{}',
+  guardrails_json TEXT NOT NULL DEFAULT '{}',
+  revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(repository_id, slug)
+);
+CREATE INDEX IF NOT EXISTS workflow_rules_repository_trigger
+  ON workflow_rules(repository_id, trigger_type, enabled);
+CREATE INDEX IF NOT EXISTS workflow_rules_command
+  ON workflow_rules(command_id);
 `;
 
 // SQLite cannot alter a CHECK constraint in place. Rebuild only the command

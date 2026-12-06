@@ -26,9 +26,11 @@ import { HumanHelpRequested } from '../tasks/human-help.ts';
 import { type HumanReply } from './human-reply.ts';
 import { type ConflictWorkspaceEvidence } from './workspace-evidence.ts';
 import { retainWorkspace, readPaused, savePaused } from './resume.ts';
-import { enqueueAndDeliverComment, OutboundPending } from './outbound.ts';
-import { hasRunnableWork } from './runnable.ts';
-import { bootstrapControlPlane, getRepositoryByName, getRepositoryByStorageKey, openControlPlaneDb } from '../control-plane/index.ts';
+import { enqueueAndDeliverComment, OutboundPending, safeError } from './outbound.ts';
+import { hasQueuedAutomationTriggersForPr, hasRunnableWork } from './runnable.ts';
+import { closeCommunicationStore, openCommunicationStore } from './communication-store.ts';
+import type { AutomationTriggerRecord } from './communication-types.ts';
+import { bootstrapControlPlane, getCommand, getRepositoryByName, getRepositoryByStorageKey, openControlPlaneDb } from '../control-plane/index.ts';
 import type { ControlPlaneDb } from '../control-plane/db.ts';
 import type { RuntimeExecution } from '../harness/runtime.ts';
 import { classifyRunFailure, terminalStatusForFailure } from './failures.ts';
@@ -64,6 +66,30 @@ import type { OutboundConnection } from './outbound.ts';
 
 function isApprovalComment(body: string) {
   return /^\s*@[^\s]+\s+\/(?:approval|approve)(?=$|\s)/i.test(body);
+}
+
+async function claimNextAutomationTrigger(root: string, repo: string, prNumber: number) {
+  const store = await openCommunicationStore(root);
+  try {
+    return await store.claimNextQueuedAutomationTrigger(repo, prNumber);
+  } finally {
+    await closeCommunicationStore(store);
+  }
+}
+
+async function settleAutomationTrigger(
+  root: string,
+  triggerId: string,
+  outcome: { kind: 'dispatched'; runId: string } | { kind: 'skipped'; reason: string } | { kind: 'failed'; error: unknown },
+) {
+  const store = await openCommunicationStore(root);
+  try {
+    if (outcome.kind === 'dispatched') await store.markAutomationTriggerDispatched(triggerId, outcome.runId);
+    else if (outcome.kind === 'skipped') await store.markAutomationTriggerSkipped(triggerId, outcome.reason);
+    else await store.markAutomationTriggerFailed(triggerId, safeError(outcome.error));
+  } finally {
+    await closeCommunicationStore(store);
+  }
 }
 
 export type ScmRunContext = {
@@ -142,7 +168,7 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     await release();
     throw error;
   }
-  if (!await hasHumanReplies(path) && !approvalRecovery && !genericApprovalRecovery) {
+  if (!await hasHumanReplies(path) && !approvalRecovery && !genericApprovalRecovery && !await hasQueuedAutomationTriggersForPr(config.root, repo, number)) {
     // Pure outbound retries belong to the independent scheduler. A direct
     // worker invocation must not allocate a new Agent run for them.
     try { return { status: 'mention_required' }; }
@@ -182,6 +208,8 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
   let activeTask: PRTask = 'conversation';
   let stop: ReturnType<typeof watchStop> | undefined;
   let feedback: Awaited<ReturnType<typeof humanFeedback>>['context'];
+  let automationTrigger: AutomationTriggerRecord | undefined;
+  let automationTriggerSettled = false;
   const requireStop = () => {
     if (!stop) throw new Error('Run stop controller is unavailable');
     return stop;
@@ -223,7 +251,10 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
       ? { handledIds: (await readState(path))?.handled_comment_ids ?? [], context: undefined }
       : await humanFeedback(path, patchpawPaths(config.root).runs, true);
     feedback = replies.context; state.handled_comment_ids = replies.handledIds;
-    if (!feedback && !recoveryEntry) return { status: 'mention_required' };
+    if (!feedback && !recoveryEntry) {
+      automationTrigger = await claimNextAutomationTrigger(config.root, repo, number);
+    }
+    if (!feedback && !recoveryEntry && !automationTrigger) return { status: 'mention_required' };
     // Production configuration supplies the app slug. Keeping identity in local config lets
     // failure notices be prepared durably before any GitHub installation/app lookup; identity
     // discovery remains a delivery-time fallback for old callers without the configured slug.
@@ -260,6 +291,18 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     });
     stop = watchStop(path, botLogin, () => state.handled_comment_ids ?? [], refuseClose);
     if (feedback) trace.save('human-feedback.json', feedback);
+    if (automationTrigger) {
+      trace.save('automation-trigger.json', automationTrigger);
+      trace.emit('automation_triggered', {
+        trigger_id: automationTrigger.trigger_id,
+        rule_id: automationTrigger.rule_id,
+        rule_slug: automationTrigger.rule_slug,
+        trigger_type: automationTrigger.trigger_type,
+        command_id: automationTrigger.command_id,
+        command_slash_name: automationTrigger.command_slash_name,
+        event_delivery_id: automationTrigger.context.event_delivery_id,
+      });
+    }
     await phase('inspect');
     // Approval needs to explain a closed change request without turning the inspection failure
     // into a generic harness error. GitHub keeps its capture artifact; GitLab enters with the
@@ -290,9 +333,44 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     const repository = scmContext ? await getRepositoryByStorageKey(controlPlane, repo) : await getRepositoryByName(controlPlane, repo);
     if (!repository) throw new Error(`Control-plane repository is missing after bootstrap: ${repo}`);
     const preparedControlPlane = requireControlPlane();
-    intent = triggeringComment
-      ? await parsePRIntent(controlPlane, repository.id, triggeringComment.body, appSlug)
-      : { kind: 'control', control: 'approval' };
+    if (triggeringComment) {
+      intent = await parsePRIntent(controlPlane, repository.id, triggeringComment.body, appSlug);
+    } else if (automationTrigger) {
+      if (!['open', 'opened'].includes(changeRequest.state)) {
+        await settleAutomationTrigger(config.root, automationTrigger.trigger_id, { kind: 'skipped', reason: 'pr_closed' });
+        automationTriggerSettled = true;
+        return { status: 'already_completed', reason: 'pr_closed' };
+      }
+      if (
+        automationTrigger.trigger_type === 'ci_failed'
+        && (
+          priorState?.phase === 'awaiting_approval'
+          || priorState?.approval_plan?.status === 'published'
+          || priorState?.conflict_proposal?.status === 'published'
+        )
+      ) {
+        await settleAutomationTrigger(config.root, automationTrigger.trigger_id, { kind: 'skipped', reason: 'awaiting_approval' });
+        automationTriggerSettled = true;
+        return { status: 'already_completed', reason: 'awaiting_approval' };
+      }
+      const command = await getCommand(controlPlane, automationTrigger.command_id);
+      if (!command || !command.enabled || command.repositoryId !== repository.id) {
+        await settleAutomationTrigger(config.root, automationTrigger.trigger_id, { kind: 'skipped', reason: 'command_disabled' });
+        automationTriggerSettled = true;
+        return { status: 'already_completed', reason: 'command_disabled' };
+      }
+      intent = {
+        kind: 'command',
+        commandId: command.id,
+        slashName: command.slashName,
+        executionType: command.executionType,
+        permission: command.permission,
+      };
+      await settleAutomationTrigger(config.root, automationTrigger.trigger_id, { kind: 'dispatched', runId });
+      automationTriggerSettled = true;
+    } else {
+      intent = { kind: 'control', control: 'approval' };
+    }
     let currentApprovalPlan = await readCurrentApprovalPlan(path);
     const requireApprovalPlan = () => {
       if (!currentApprovalPlan) throw new Error('Approval Plan is unavailable');
@@ -374,7 +452,7 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     const preparedExecution = await prepareExecution({
       root: config.root, repo, prNumber: number, runId, trace, state, changeRequest: currentChangeRequest, scm: adapter, projectId,
       snapshotPath, path, task, intent, repository, currentApprovalPlan,
-      approvalRequested, approvedConflictRepair, approvalRecord, approvalRecovery, triggeringComment, feedback,
+      approvalRequested, approvedConflictRepair, approvalRecord, approvalRecovery, triggeringComment, automationTrigger, feedback,
       currentBase, retained, currentConflictProposal, discussingPause, discussingConflict, botLogin, stop: requireStop(), workspaceNotice, executionId, phase, finish,
       controlPlane: preparedControlPlane,
       setCreatedWorkspace: value => { createdWorkspace = value; },
@@ -410,9 +488,18 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     const writeback = decideWriteback({ permission: snapshot.command?.permission, approvedWrite: genericApprovalWrite,
       sameRepo: isSameRepoWriteback(currentChangeRequest, repo) });
     if (writeback.kind === 'refused') {
+      if (triggeringComment) state.handled_comment_ids = [...new Set([...(state.handled_comment_ids ?? []), triggeringComment.comment_id])];
       return await finish('needs_human', { reason: writeback.reason, approval_rejection_code: writeback.code });
     }
     const seed = async () => ({ ...await seedContext(currentChangeRequest, ws, trace, currentBase), human_feedback: feedback,
+      automation_trigger: automationTrigger ? {
+        trigger_id: automationTrigger.trigger_id,
+        rule_slug: automationTrigger.rule_slug,
+        rule_display_name: automationTrigger.rule_display_name,
+        trigger_type: automationTrigger.trigger_type,
+        command: `/${automationTrigger.command_slash_name}`,
+        summary: automationTrigger.context.summary ?? null,
+      } : undefined,
       execution_id: executionId, resumed: !!resumed, retained_for_discussion: !!discussingPause, workspace_notice: workspaceNotice, previous_stop_report: resumed ? await readArtifact(trace.dir, 'resume-stop-report.json') : null,
       previous_closeout: resumed ? await readArtifact(trace.dir, 'resume-closeout.json') : null,
       conflict_workspace_evidence: conflictEvidence?.evidence ?? null,
@@ -475,9 +562,10 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         credentialScopeUrl: adapter.connection.instanceUrl, token, guard: () => requireStop().guard(), beforePush: async (candidateSha) => {
           state.current_head_sha = candidateSha;
           state.last_patchpaw_commit = candidateSha;
+          state.last_patchpaw_task = activeTask;
           await phase('publishing');
         } });
-      state.current_head_sha = outcome.confirmedRemoteHead; state.last_patchpaw_commit = outcome.commitSha;
+      state.current_head_sha = outcome.confirmedRemoteHead; state.last_patchpaw_commit = outcome.commitSha; state.last_patchpaw_task = activeTask;
       confirmedRemoteHead = outcome.confirmedRemoteHead;
     };
     const hasWorkspaceChanges = async () => (await workspaceChangesSince(ws, state.current_head_sha, trace)).has_changes;
@@ -548,6 +636,10 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
       });
     }
   } catch (error) {
+    if (automationTrigger && !automationTriggerSettled) {
+      await settleAutomationTrigger(config.root, automationTrigger.trigger_id, { kind: 'failed', error }).catch(() => {});
+      automationTriggerSettled = true;
+    }
     if (error instanceof TaskStopped || stop?.signal.aborted) {
       if (approvalRecord?.status === 'accepted' && approvalRecord.phase !== 'completed') {
         approvalRecord = await updateConflictApproval(path, approvalRecord.approval_id, { phase: 'interrupted' }) ?? approvalRecord;

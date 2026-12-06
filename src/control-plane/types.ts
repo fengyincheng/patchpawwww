@@ -9,6 +9,8 @@ export type ExecutionType = typeof EXECUTION_TYPES[number];
 
 export const PERMISSIONS = ['read_only', 'read_write', 'read_write_approval'] as const;
 export type Permission = typeof PERMISSIONS[number];
+export const WORKFLOW_TRIGGER_TYPES = ['pr_opened', 'pr_synchronized', 'pr_labeled', 'ci_failed', 'pr_conflicted'] as const;
+export type WorkflowTriggerType = typeof WORKFLOW_TRIGGER_TYPES[number];
 export type AssetScope = 'public' | 'repository';
 export type BindingKind = 'main' | 'common' | 'auxiliary';
 
@@ -126,6 +128,52 @@ export interface ConversationProfile {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface WorkflowRuleFilters {
+  ignoreDraft: boolean;
+  ignoreBotAuthors: boolean;
+  excludeAuthors: string[];
+  baseBranches: string[];
+  requireLabels: string[];
+  excludeLabels: string[];
+  allowForkPr: boolean;
+}
+
+export interface WorkflowRuleGuardrails {
+  maxRunsPerPr: number | null;
+  cooldownSeconds: number;
+  triggerOnBotPush: boolean;
+}
+
+export interface WorkflowRule {
+  id: string;
+  repositoryId: string;
+  slug: string;
+  displayName: string;
+  description: string;
+  triggerType: WorkflowTriggerType;
+  commandId: string;
+  enabled: boolean;
+  filters: WorkflowRuleFilters;
+  guardrails: WorkflowRuleGuardrails;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowRuleInput {
+  repositoryId: string;
+  slug: string;
+  displayName: string;
+  description?: string;
+  triggerType: WorkflowTriggerType;
+  commandId: string;
+  enabled?: boolean;
+  filters?: Partial<WorkflowRuleFilters>;
+  guardrails?: Partial<WorkflowRuleGuardrails>;
+}
+
+export type WorkflowRulePatch = Partial<Omit<WorkflowRuleInput, 'repositoryId'>> & { repositoryId?: string };
 
 export type BootstrapMarkerState = 'seeded' | 'override' | 'disabled' | 'tombstone';
 
@@ -256,5 +304,5 @@ export interface BootstrapReport {
   publicSkills: SkillAsset[];
   provider: Provider;
   model: ProviderModel;
-  repositoryResults: Array<{ repository: Repository; created: boolean; commandIds: string[]; profileId: string }>;
+  repositoryResults: Array<{ repository: Repository; created: boolean; commandIds: string[]; profileId: string; workflowRuleIds?: string[] }>;
 }

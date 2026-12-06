@@ -1,8 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   ControlPlaneError,
+  WORKFLOW_TRIGGER_TYPES,
   bootstrapControlPlane,
   copyPublicPrompt,
   copyPublicSkill,
@@ -11,6 +13,7 @@ import {
   createProviderModel,
   createPrompt,
   createSkill,
+  createWorkflowRule,
   deleteCommand,
   deleteProvider,
   deleteProviderCredential,
@@ -18,6 +21,8 @@ import {
   deletePrompt,
   deleteRepository,
   deleteSkill,
+  deleteWorkflowRule,
+  ensureSeededWorkflowRulesForRepository,
   getCommand,
   getConversationProfile,
   getPrompt,
@@ -26,12 +31,15 @@ import {
   getRepositoryByName,
   getRepository,
   getSkill,
+  getWorkflowRule,
+  listAllWorkflowRules,
   listCommands,
   listProviderModels,
   listPrompts,
   listProviders,
   listRepositories,
   listSkills,
+  listWorkflowRules,
   openControlPlaneDb,
   resolveEffectiveConfiguration,
   saveConversationProfile,
@@ -43,6 +51,7 @@ import {
   updatePrompt,
   updateRepository,
   updateSkill,
+  updateWorkflowRule,
   type Command,
   type CommandInput,
   type ControlPlaneDb,
@@ -51,7 +60,10 @@ import {
   type Provider,
   type ProviderInput,
   type ProviderModel,
+  type Repository,
   type SkillAsset,
+  type WorkflowRule,
+  type WorkflowRulePatch,
   createScmConnection,
   deleteScmConnection,
   getScmConnection,
@@ -59,6 +71,8 @@ import {
   updateScmConnection,
   type ScmConnectionInput,
 } from '../control-plane/index.ts';
+import { closeCommunicationStore, communicationDbPath, openCommunicationStore } from '../runner/communication-store.ts';
+import type { AutomationTriggerRecord, AutomationTriggerStatus } from '../runner/communication-types.ts';
 import { normalizeRepositoryName } from '../control-plane/common.ts';
 import { builtinPromptBySlug } from '../control-plane/builtin-prompts.ts';
 import type { GitHubReader } from '../github/client.ts';
@@ -333,6 +347,123 @@ const scmConnectionFields = {
 const scmConnectionCreateSchema = z.object(scmConnectionFields).strict().required({ kind: true, instance_url: true });
 const scmConnectionPatchSchema = z.object({ ...scmConnectionFields, expected_revision: revisionSchema.optional() }).partial().strict();
 const scmSecretSchema = z.object({ secret: z.string().min(1).max(64 * 1024) }).strict();
+const workflowFiltersSchema = z.object({
+  ignore_draft: z.boolean().optional(),
+  ignore_bot_authors: z.boolean().optional(),
+  exclude_authors: z.array(z.string().max(128)).max(100).optional(),
+  base_branches: z.array(z.string().max(256)).max(100).optional(),
+  require_labels: z.array(z.string().max(128)).max(100).optional(),
+  exclude_labels: z.array(z.string().max(128)).max(100).optional(),
+  allow_fork_pr: z.boolean().optional(),
+}).strict();
+const workflowGuardrailsSchema = z.object({
+  max_runs_per_pr: z.number().int().min(1).max(50).nullable().optional(),
+  cooldown_seconds: z.number().int().min(0).max(86400).optional(),
+  trigger_on_bot_push: z.boolean().optional(),
+}).strict();
+const workflowRuleFields = {
+  slug: z.string().min(1).max(64),
+  display_name: z.string().max(200),
+  description: z.string().max(2000).optional(),
+  trigger_type: z.enum(WORKFLOW_TRIGGER_TYPES),
+  command_id: z.string().min(1).max(128),
+  enabled: z.boolean().optional(),
+  filters: workflowFiltersSchema.optional(),
+  guardrails: workflowGuardrailsSchema.optional(),
+};
+const workflowRuleCreateSchema = z.object(workflowRuleFields).strict();
+const workflowRulePatchSchema = z.object({ ...workflowRuleFields, expected_revision: revisionSchema.optional() }).partial().strict();
+
+const AUTOMATION_TRIGGER_STATUS_SET = new Set<string>(['pending_check', 'queued', 'running', 'dispatched', 'skipped', 'failed']);
+
+function workflowRuleDto(rule: WorkflowRule, command: Command | undefined, repository?: Repository) {
+  return {
+    id: rule.id,
+    repository_id: rule.repositoryId,
+    repository_full_name: repository?.fullNameNormalized ?? null,
+    repository_display_name: repository?.displayName ?? null,
+    slug: rule.slug,
+    display_name: rule.displayName,
+    description: rule.description,
+    trigger_type: rule.triggerType,
+    command_id: rule.commandId,
+    command_slash_name: command?.slashName ?? null,
+    command_display_name: command?.displayName ?? null,
+    command_permission: command?.permission ?? null,
+    command_execution_type: command?.executionType ?? null,
+    command_enabled: command?.enabled ?? false,
+    enabled: rule.enabled,
+    filters: {
+      ignore_draft: rule.filters.ignoreDraft,
+      ignore_bot_authors: rule.filters.ignoreBotAuthors,
+      exclude_authors: rule.filters.excludeAuthors,
+      base_branches: rule.filters.baseBranches,
+      require_labels: rule.filters.requireLabels,
+      exclude_labels: rule.filters.excludeLabels,
+      allow_fork_pr: rule.filters.allowForkPr,
+    },
+    guardrails: {
+      max_runs_per_pr: rule.guardrails.maxRunsPerPr,
+      cooldown_seconds: rule.guardrails.cooldownSeconds,
+      trigger_on_bot_push: rule.guardrails.triggerOnBotPush,
+    },
+    revision: rule.revision,
+    created_at: rule.createdAt,
+    updated_at: rule.updatedAt,
+  };
+}
+
+function automationTriggerDto(record: AutomationTriggerRecord) {
+  return {
+    id: record.id,
+    trigger_id: record.trigger_id,
+    repo: record.repo,
+    repository_id: record.repository_id,
+    pr_number: record.pr_number,
+    rule_id: record.rule_id,
+    rule_slug: record.rule_slug,
+    rule_display_name: record.rule_display_name,
+    trigger_type: record.trigger_type,
+    command_id: record.command_id,
+    command_slash_name: record.command_slash_name,
+    head_sha: record.head_sha,
+    base_sha: record.base_sha,
+    status: record.status,
+    skip_reason: record.skip_reason,
+    run_id: record.run_id,
+    attempt_count: record.attempt_count,
+    summary: record.context.summary ?? null,
+    pr_title: record.context.pr_title ?? null,
+    pr_html_url: record.context.pr_html_url ?? null,
+    pr_author: record.context.pr_author ?? null,
+    base_ref: record.context.base_ref ?? null,
+    source_reason: record.context.source_reason ?? null,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+  };
+}
+
+function parseWorkflowFiltersInput(input: z.infer<typeof workflowFiltersSchema> | undefined) {
+  if (!input) return undefined;
+  return {
+    ...(input.ignore_draft !== undefined ? { ignoreDraft: input.ignore_draft } : {}),
+    ...(input.ignore_bot_authors !== undefined ? { ignoreBotAuthors: input.ignore_bot_authors } : {}),
+    ...(input.exclude_authors !== undefined ? { excludeAuthors: input.exclude_authors } : {}),
+    ...(input.base_branches !== undefined ? { baseBranches: input.base_branches } : {}),
+    ...(input.require_labels !== undefined ? { requireLabels: input.require_labels } : {}),
+    ...(input.exclude_labels !== undefined ? { excludeLabels: input.exclude_labels } : {}),
+    ...(input.allow_fork_pr !== undefined ? { allowForkPr: input.allow_fork_pr } : {}),
+  };
+}
+
+function parseWorkflowGuardrailsInput(input: z.infer<typeof workflowGuardrailsSchema> | undefined) {
+  if (!input) return undefined;
+  return {
+    ...(input.max_runs_per_pr !== undefined ? { maxRunsPerPr: input.max_runs_per_pr } : {}),
+    ...(input.cooldown_seconds !== undefined ? { cooldownSeconds: input.cooldown_seconds } : {}),
+    ...(input.trigger_on_bot_push !== undefined ? { triggerOnBotPush: input.trigger_on_bot_push } : {}),
+  };
+}
 
 function requestId() { return randomUUID(); }
 
@@ -1031,6 +1162,120 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
     const profile = await getConversationProfile(store, repository.id);
     if (!profile) throw new ControlPlaneError('not_found', 'Conversation Profile was not found.', 'conversation_profile');
     return effectiveDto(store, await resolveEffectiveConfiguration(store, { kind: 'conversation', repositoryId: repository.id, profileId: profile.id, executionId: `admin-${randomUUID()}` }));
+  }));
+
+  async function repositoryWorkflowRule(request: FastifyRequest) {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const id = String((request.params as Record<string, string>).id);
+    const rule = await getWorkflowRule(store, id);
+    if (!rule || rule.repositoryId !== repository.id) throw new ControlPlaneError('not_found', 'Workflow rule was not found.', 'id');
+    return { store, repository, rule };
+  }
+  app.get('/api/admin/repositories/:repo/workflows', { preHandler: guarded() }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    if (repository.scmKind === 'github') await ensureSeededWorkflowRulesForRepository(store, repository.id);
+    const [rules, commands] = await Promise.all([listWorkflowRules(store, repository.id), listCommands(store, repository.id)]);
+    const commandById = new Map(commands.map(cmd => [cmd.id, cmd]));
+    return rules.map(rule => workflowRuleDto(rule, commandById.get(rule.commandId), repository));
+  }));
+  app.post('/api/admin/repositories/:repo/workflows', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const body = parseBody(request, workflowRuleCreateSchema);
+    const created = await createWorkflowRule(store, {
+      repositoryId: repository.id,
+      slug: body.slug,
+      displayName: body.display_name,
+      description: body.description,
+      triggerType: body.trigger_type,
+      commandId: body.command_id,
+      enabled: body.enabled,
+      filters: parseWorkflowFiltersInput(body.filters),
+      guardrails: parseWorkflowGuardrailsInput(body.guardrails),
+    });
+    const command = await getCommand(store, created.commandId);
+    return workflowRuleDto(created, command, repository);
+  }));
+  app.get('/api/admin/repositories/:repo/workflows/:id', { preHandler: guarded() }, withRoute(async request => {
+    const { store, repository, rule } = await repositoryWorkflowRule(request);
+    const command = await getCommand(store, rule.commandId);
+    return workflowRuleDto(rule, command, repository);
+  }));
+  app.patch('/api/admin/repositories/:repo/workflows/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const { store, repository, rule } = await repositoryWorkflowRule(request);
+    const body = parseBody(request, workflowRulePatchSchema);
+    const { expected_revision, ...patch } = body;
+    const rulePatch: WorkflowRulePatch = {
+      ...(patch.slug !== undefined ? { slug: patch.slug } : {}),
+      ...(patch.display_name !== undefined ? { displayName: patch.display_name } : {}),
+      ...(patch.description !== undefined ? { description: patch.description } : {}),
+      ...(patch.trigger_type !== undefined ? { triggerType: patch.trigger_type } : {}),
+      ...(patch.command_id !== undefined ? { commandId: patch.command_id } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.filters !== undefined ? { filters: parseWorkflowFiltersInput(patch.filters) } : {}),
+      ...(patch.guardrails !== undefined ? { guardrails: parseWorkflowGuardrailsInput(patch.guardrails) } : {}),
+    };
+    const updated = await updateWorkflowRule(store, rule.id, rulePatch, { expectedRevision: expectedRevision(request, { expected_revision }) });
+    const command = await getCommand(store, updated.commandId);
+    return workflowRuleDto(updated, command, repository);
+  }));
+  app.delete('/api/admin/repositories/:repo/workflows/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const { store, rule } = await repositoryWorkflowRule(request);
+    await deleteWorkflowRule(store, rule.id, { expectedRevision: expectedRevision(request) });
+    return { deleted: true, id: rule.id };
+  }));
+  app.get('/api/admin/workflows', { preHandler: guarded() }, withRoute(async () => {
+    const store = await db();
+    const repositories = await listRepositories(store);
+    for (const repo of repositories) {
+      if (repo.scmKind === 'github') await ensureSeededWorkflowRulesForRepository(store, repo.id);
+    }
+    const allRules = await listAllWorkflowRules(store);
+    const repoById = new Map(repositories.map(repo => [repo.id, repo]));
+    const commandById = new Map<string, Command>();
+    for (const repo of repositories) {
+      for (const cmd of await listCommands(store, repo.id)) commandById.set(cmd.id, cmd);
+    }
+    const grouped = repositories.map(repo => ({
+      repository: repositoryDto(repo),
+      rules: allRules
+        .filter(rule => rule.repositoryId === repo.id)
+        .map(rule => workflowRuleDto(rule, commandById.get(rule.commandId), repo)),
+    }));
+    return {
+      repositories: grouped,
+      rules: allRules.map(rule => workflowRuleDto(rule, commandById.get(rule.commandId), repoById.get(rule.repositoryId))),
+    };
+  }));
+  app.get('/api/admin/workflows/triggers', { preHandler: guarded() }, withRoute(async request => {
+    if (!existsSync(communicationDbPath(config.root))) return [];
+    const repo = queryValue(request, 'repo');
+    const repositoryId = queryValue(request, 'repository_id');
+    const ruleId = queryValue(request, 'rule_id');
+    const rawStatus = queryValue(request, 'status');
+    const rawLimit = queryValue(request, 'limit');
+    if (rawStatus !== undefined && !AUTOMATION_TRIGGER_STATUS_SET.has(rawStatus)) {
+      throw new AdminApiError('invalid_payload', `Unsupported trigger status filter: ${rawStatus}`, 422, 'status');
+    }
+    const limit = rawLimit !== undefined ? Number(rawLimit) : 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new AdminApiError('invalid_payload', 'limit must be an integer between 1 and 200.', 422, 'limit');
+    }
+    const commStore = await openCommunicationStore(config.root);
+    try {
+      const triggers = await commStore.listAutomationTriggers({
+        ...(repo ? { repo: repo.toLowerCase() } : {}),
+        ...(repositoryId ? { repositoryId } : {}),
+        ...(ruleId ? { ruleId } : {}),
+        ...(rawStatus ? { status: rawStatus as AutomationTriggerStatus } : {}),
+        limit,
+      });
+      return triggers.map(automationTriggerDto);
+    } finally {
+      await closeCommunicationStore(commStore);
+    }
   }));
 
   // Read-only local observability projections (reuses PATCHPAW_HOME/runs/* directly; no external SCM calls).

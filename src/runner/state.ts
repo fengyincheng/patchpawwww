@@ -8,7 +8,7 @@ import { isRunPhase, parseRunPhase, type RunPhase } from './phases.ts';
 
 export interface RunState {
   repo: string; pr_number: number; run_id: string; current_head_sha: string;
-  phase: RunPhase; repair_attempts: number; last_patchpaw_commit: string | null; waiting_for_ci: boolean;
+  phase: RunPhase; repair_attempts: number; last_patchpaw_commit: string | null; last_patchpaw_task?: string | null; waiting_for_ci: boolean;
   active: boolean; pid: number;
   handled_comment_ids?: number[];
   execution_id?: number;

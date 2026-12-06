@@ -1,11 +1,14 @@
+import { existsSync } from 'node:fs';
 import { createGitHub, type GitHubReader } from '../github/client.ts';
+import { prepareControlPlaneDb } from '../control-plane/db.ts';
 import { claimRun, readState, statePath, workerStatus } from './state.ts';
 import { retryAfterMs } from '../harness/retry.ts';
 import { drainDueDeliveries, OUTBOUND_LOCK_BUSY_RETRY_MS, safeError, type OutboundConnection, type OutboundItem, type StoredItem } from './outbound.ts';
 import { verifyInboundNow } from './inbound-verification.ts';
+import { dispatchIdleQueuedAutomationTriggers, processAutomationQueue } from './automation-evaluator.ts';
 import { createCommunicationWakeServer, registerCommunicationWake, type CommunicationWakeServer } from './communication-wake.ts';
 import { closeCommunicationStore, openCommunicationStore, type CommunicationStore } from './communication-store.ts';
-import type { InboundRecord } from './communication-types.ts';
+import type { AutomationTriggerRecord, InboundRecord } from './communication-types.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import { withRuntimeLock } from '../migration/runtime-lock.ts';
 import { reconcileLegacyOutbox } from './communication-legacy-reconciliation.ts';
@@ -39,6 +42,8 @@ export interface SchedulerConfig {
   inboundScmReader?: ScmInboundReader | ((connectionId: string) => ScmInboundReader | undefined);
   /** Platform-aware outbox connection resolver. GitHub remains the default resolver. */
   connectionFor?: (item: OutboundItem) => Promise<OutboundConnection>;
+  /** Callback when a workflow automation trigger transitions to queued and needs a PR worker. */
+  onAutomationTrigger?: (trigger: AutomationTriggerRecord) => Promise<void>;
 }
 
 export interface CommunicationSchedulerService {
@@ -173,8 +178,12 @@ export function startCommunicationScheduler(config: SchedulerConfig, githubOverr
           }
           await store!.recoverExpiredSending(new Date().toISOString());
           await processInbound();
+          await processAutomationQueue(store!, github, { root: config.root, botLogin }, config.onAutomationTrigger);
           await drainDueDeliveries(config.root, item => connectionFor(item), 25);
           await processFinalizations();
+          if (config.onAutomationTrigger) {
+            await dispatchIdleQueuedAutomationTriggers(store!, config.root, config.onAutomationTrigger);
+          }
         } while (dirty || await store!.hasDueCommunication(new Date().toISOString()));
         await armDeadline();
       });
@@ -218,6 +227,9 @@ export function startCommunicationScheduler(config: SchedulerConfig, githubOverr
   };
 
   const initialize = (async () => {
+    if (existsSync(patchpawPaths(config.root).controlPlaneDb)) {
+      await prepareControlPlaneDb(config.root).catch(() => {});
+    }
     store = await openCommunicationStore(config.root, config.legacyHome);
     if (config.wakeTransport !== 'memory') {
       wakeServer = createCommunicationWakeServer(config.root, requestPump, config.wakeTransport, config.wakeSocketPath);

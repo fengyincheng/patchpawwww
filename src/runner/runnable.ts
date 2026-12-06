@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hasHumanReplies } from './human-feedback.ts';
@@ -5,18 +6,31 @@ import { readState, statePath } from './state.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import { readUnfinishedConflictApproval } from './conflict-approval.ts';
 import { readUnfinishedApprovalPlanClaim } from './approval-plans.ts';
+import { closeCommunicationStore, communicationDbPath, openCommunicationStore } from './communication-store.ts';
 
 async function json(path: string) {
   try { return JSON.parse(await readFile(path, 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
 }
 
+export async function hasQueuedAutomationTriggersForPr(root: string, repo: string, number: number) {
+  if (!existsSync(communicationDbPath(root))) return false;
+  const store = await openCommunicationStore(root);
+  try {
+    return await store.hasQueuedAutomationTriggers(repo, number);
+  } finally {
+    await closeCommunicationStore(store);
+  }
+}
+
 // One wake predicate for PR-local mechanical work. Pure outbound retries are
 // handled by the outbox scheduler, while this predicate lets legacy review,
-// notice and close recovery run without requiring another human comment.
+// notice, close recovery, and queued automation triggers run without requiring
+// another human comment.
 export async function hasRunnableWork(root: string, repo: string, number: number) {
   const path = statePath(patchpawPaths(root).state, repo, number);
   if (await hasHumanReplies(path)) return true;
+  if (await hasQueuedAutomationTriggersForPr(root, repo, number)) return true;
   const state = await readState(path);
   if (!state) return false;
   // An approval claim/repair is durable work even after the source comment has been

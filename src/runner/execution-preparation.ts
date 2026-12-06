@@ -3,6 +3,7 @@ import type { ControlPlaneDb } from '../control-plane/db.ts';
 import type { ChangeRequestSnapshot, ScmAdapter } from '../scm/types.ts';
 import { resolveExecution, validateCommandSnapshot, writeCommandSnapshot } from '../control-plane/index.ts';
 import type { CommandSnapshot, SnapshotReference } from '../control-plane/snapshots.ts';
+import type { AutomationTriggerRecord } from './communication-types.ts';
 import type { HumanReply } from './human-reply.ts';
 import type { ParsedIntent, PRTask } from './command.ts';
 import type { ConflictApprovalRecord } from './conflict-approval.ts';
@@ -59,6 +60,7 @@ export interface ExecutionPreparationInput {
   approvalRecovery?: ConflictApprovalRecord;
   approvalSnapshot?: CommandSnapshot;
   triggeringComment?: HumanReply;
+  automationTrigger?: AutomationTriggerRecord;
   feedback?: { previous_run_id?: string; new_comment_ids: number[] };
   controlPlane: ControlPlaneDb;
   currentBase: { ref: string; sha: string };
@@ -103,7 +105,7 @@ export async function readPriorConflictEvidence(root: string, repairRunId: strin
 
 export async function prepareExecution(input: ExecutionPreparationInput): Promise<ExecutionPreparationResult> {
   const { root, repo, prNumber, runId, trace, state, changeRequest, scm, projectId, snapshotPath, path, task, intent, repository, approvalRequested,
-    approvalRecovery, triggeringComment, feedback, controlPlane, currentBase, retained, currentConflictProposal,
+    approvalRecovery, triggeringComment, automationTrigger, feedback, controlPlane, currentBase, retained, currentConflictProposal,
     discussingPause, discussingConflict, botLogin, stop, phase, finish } = input;
   let approvedConflictRepair = input.approvedConflictRepair;
   let approvalRecord = input.approvalRecord;
@@ -205,10 +207,22 @@ export async function prepareExecution(input: ExecutionPreparationInput): Promis
     provider_id: snapshot.provider.id, model_id: snapshot.provider.model.id, model: snapshot.provider.model.identifier,
     provider: snapshot.provider.base_url, reasoning_effort: snapshot.provider.request_options.reasoning_effort ?? null,
     task_chain: [], prompt_version: OPERATION_PROMPT_VERSION, toolset_version: snapshot.toolset_version,
-    started_at: new Date(trace.started).toISOString(), entry: feedback ? 'scm_comment' : 'scm_api', scm_snapshot_path: snapshotPath ?? null,
+    started_at: new Date(trace.started).toISOString(), entry: automationTrigger ? 'workflow_automation' : feedback ? 'scm_comment' : 'scm_api', scm_snapshot_path: snapshotPath ?? null,
     snapshot_path: snapshotReference.snapshot_path, snapshot_id: snapshotReference.snapshot_id, snapshot_sha256: snapshotReference.snapshot_sha256,
     snapshot_schema_version: snapshotReference.snapshot_schema_version, snapshot_execution_id: snapshot.execution_id,
-    reply_to_run_id: feedback?.previous_run_id, human_comment_ids: feedback?.new_comment_ids, request_author: triggeringComment?.author };
+    reply_to_run_id: feedback?.previous_run_id, human_comment_ids: feedback?.new_comment_ids,
+    request_author: triggeringComment?.author ?? (automationTrigger ? `workflow:${automationTrigger.rule_slug}` : undefined),
+    ...(automationTrigger ? {
+      workflow_trigger: {
+        trigger_id: automationTrigger.trigger_id,
+        rule_id: automationTrigger.rule_id,
+        rule_slug: automationTrigger.rule_slug,
+        rule_display_name: automationTrigger.rule_display_name,
+        trigger_type: automationTrigger.trigger_type,
+        event_delivery_id: automationTrigger.context.event_delivery_id,
+        summary: automationTrigger.context.summary ?? null,
+      },
+    } : {}) };
   manifest.execution_id = executionId; manifest.workspace_path = ws.path; manifest.previous_execution_run_id = resumed?.run_id ?? null;
   if (resumed) {
     const previous = join(patchpawPaths(root).runs, resumed.run_id);

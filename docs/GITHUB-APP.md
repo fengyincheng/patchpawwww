@@ -10,7 +10,15 @@ PatchPaw 是自托管服务，操作员为自己的部署创建并维护 GitHub 
 https://patchpaw.example.com/github/webhook
 ```
 
-Webhook secret 必须和 `PATCHPAW_GITHUB_WEBHOOK_SECRET` 完全一致。PatchPaw 先校验 `x-hub-signature-256`，签名无效时不会解析 JSON。建议启用 `pull_request` 与 `issue_comment`；只有确实使用安装状态同步时才添加安装相关事件。
+Webhook secret 必须和 `PATCHPAW_GITHUB_WEBHOOK_SECRET` 完全一致。PatchPaw 先校验 `x-hub-signature-256`，签名无效时不会解析 JSON。
+
+推荐订阅的事件：
+- `issue_comment`：手动 `@patchpaw /command` 触发与人工审批；
+- `pull_request`：自动化规则监听 PR 打开、同步提交、Draft 转 Ready for review 与打标签事件；
+- `check_suite`：GitHub Actions / CI 失败时自动触发关联命令（如 `/ci`）；
+- `push`：目标分支（如 `main`）合入新提交后，异步回查同分支 open PR 是否产生合并冲突并自动触发关联命令（如 `/conflict`）。
+
+只有确实使用安装状态同步时才添加安装相关事件。
 
 ## 最小权限
 

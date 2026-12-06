@@ -91,3 +91,68 @@ export interface InboundRecord {
 }
 
 export type InboundStatus = 'pending_verification' | 'verified' | 'rejected' | 'dispatched' | 'retired';
+
+export type AutomationEventKind = 'pr_lifecycle' | 'check_suite_failed' | 'branch_updated';
+export type AutomationEventStatus = 'pending' | 'completed' | 'failed';
+export type AutomationTriggerStatus = 'pending_check' | 'queued' | 'running' | 'dispatched' | 'skipped' | 'failed';
+
+export interface AutomationEventRecord {
+  id: number;
+  delivery_id: string;
+  repo: string;
+  event_kind: AutomationEventKind;
+  pr_number: number | null;
+  branch_ref: string | null;
+  head_sha: string | null;
+  payload: Record<string, unknown>;
+  status: AutomationEventStatus;
+  attempt_count: number;
+  next_attempt_at: string;
+  last_error: SafeCommunicationError | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutomationTriggerContext {
+  event_delivery_id: string;
+  event_kind: AutomationEventKind;
+  installation_id?: number;
+  source_action?: string;
+  source_reason?: string;
+  added_label?: string | null;
+  check_suite_id?: number;
+  check_conclusion?: string;
+  branch_ref?: string;
+  pr_title?: string;
+  pr_html_url?: string;
+  pr_author?: string;
+  base_ref?: string;
+  summary?: string;
+}
+
+export interface AutomationTriggerRecord {
+  id: number;
+  trigger_id: string;
+  event_id: number;
+  repo: string;
+  repository_id: string;
+  pr_number: number;
+  rule_id: string;
+  rule_slug: string;
+  rule_display_name: string;
+  trigger_type: string;
+  command_id: string;
+  command_slash_name: string;
+  head_sha: string | null;
+  base_sha: string | null;
+  dedupe_key: string | null;
+  status: AutomationTriggerStatus;
+  skip_reason: string | null;
+  run_id: string | null;
+  attempt_count: number;
+  next_attempt_at: string;
+  last_error: SafeCommunicationError | null;
+  context: AutomationTriggerContext;
+  created_at: string;
+  updated_at: string;
+}

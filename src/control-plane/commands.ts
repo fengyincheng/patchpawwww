@@ -188,6 +188,10 @@ export async function deleteCommand(db: ControlPlaneDb, id: string, options: { e
     if (!result.rows[0]) notFound('Command', id);
     const current = commandBaseFromRow(result.rows[0]);
     assertExpectedRevision(current.revision, options.expectedRevision, 'Command');
+    const workflowRefs = await transaction.execute('SELECT COUNT(*) AS count FROM workflow_rules WHERE command_id = :id', { id });
+    if (Number(workflowRefs.rows[0]?.count ?? 0) > 0) {
+      throw new ControlPlaneError('referenced_resource', `Command is still referenced by workflow rule(s): /${current.slashName}`);
+    }
     await transaction.execute('DELETE FROM commands WHERE id = :id', { id });
     await bumpRepository(transaction, current.repositoryId);
     await putMarker(transaction, { repositoryId: current.repositoryId, seedKey: `command:${current.slashName}`, resourceKind: 'command', resourceId: id,

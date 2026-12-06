@@ -81,7 +81,8 @@ export async function deleteRepository(db: ControlPlaneDb, id: string, options: 
       (SELECT COUNT(*) FROM prompt_assets WHERE repository_id = :id) +
       (SELECT COUNT(*) FROM skill_assets WHERE repository_id = :id) +
       (SELECT COUNT(*) FROM commands WHERE repository_id = :id) +
-      (SELECT COUNT(*) FROM conversation_profiles WHERE repository_id = :id) AS count`, { id });
+      (SELECT COUNT(*) FROM conversation_profiles WHERE repository_id = :id) +
+      (SELECT COUNT(*) FROM workflow_rules WHERE repository_id = :id) AS count`, { id });
     if (Number(counts.rows[0]?.count ?? 0) > 0) {
       throw new ControlPlaneError('referenced_resource', `Repository is still referenced by control-plane configuration: ${id}`);
     }

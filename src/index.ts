@@ -1,5 +1,5 @@
 import { loadConfig, projectRoot } from './config/env.ts';
-import { dispatchHumanReply } from './runner/dispatch.ts';
+import { dispatchAutomationTrigger, dispatchHumanReply } from './runner/dispatch.ts';
 import { createGitHub } from './github/client.ts';
 import { buildServer } from './server/app.ts';
 import { startCommunicationScheduler } from './runner/communication-scheduler.ts';
@@ -76,6 +76,7 @@ try {
       const { data: installation } = await github.app.rest.apps.getRepoInstallation({ owner, repo });
       return { client: github.installation(installation.id), botLogin: config.botLogin };
     },
+    onAutomationTrigger: trigger => dispatchAutomationTrigger(runtimeHome, trigger, projectRoot),
   }, github,
     comment => dispatchHumanReply(runtimeHome, comment, projectRoot));
   await communication.ready;

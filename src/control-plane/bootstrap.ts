@@ -13,6 +13,7 @@ import { discoverManagedRepositories } from './managed-repositories.ts';
 import { promptFromRow } from './prompts.ts';
 import { skillFromRow } from './skills.ts';
 import { builtinPromptBySlug, publicBuiltinPrompts } from './builtin-prompts.ts';
+import { seedDefaultWorkflowRulesInTransaction } from './workflows.ts';
 import type { BootstrapOptions, BootstrapReport, BootstrapRepositoryInput, PromptAsset, Provider, ProviderModel, Repository, SkillAsset } from './types.ts';
 
 export const CONTROL_PLANE_BOOTSTRAP_VERSION = 'patchpaw-bootstrap-v1';
@@ -321,9 +322,10 @@ export async function bootstrapControlPlane(options: BootstrapOptions): Promise<
           await builtInCommand(transaction, managed.repository, modelSeed.model, 'conflict', copied.prompts, humanHelp, shared),
         ];
         const profileId = await conversationProfile(transaction, managed.repository, modelSeed.model, copied.prompts, humanHelp, shared);
+        const seededWorkflows = await seedDefaultWorkflowRulesInTransaction(transaction, managed.repository);
         const finalRepository = repositoryFromRow((await transaction.execute('SELECT * FROM repositories WHERE id = :id', { id: managed.repository.id })).rows[0]);
         repositories[repositories.length - 1] = finalRepository;
-        repositoryResults.push({ repository: finalRepository, created: managed.created, commandIds, profileId });
+        repositoryResults.push({ repository: finalRepository, created: managed.created, commandIds, profileId, workflowRuleIds: seededWorkflows.ruleIds });
       }
       await db.setMeta('bootstrap_version', CONTROL_PLANE_BOOTSTRAP_VERSION, transaction);
       await db.setMeta('bootstrap_completed_at', isoNow(), transaction);

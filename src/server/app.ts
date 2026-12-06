@@ -7,8 +7,14 @@ import { resolve, sep } from 'node:path';
 import { verifySignature } from '../github/webhook.ts';
 import type { GitHubReader } from '../github/client.ts';
 import { normalizeSnapshot, saveSnapshot, saveVerification, verifySnapshot, supportedActions } from '../github/snapshot.ts';
+import {
+  normalizeCheckSuiteAutomationEvent,
+  normalizePullRequestAutomationEvent,
+  normalizePushAutomationEvent,
+} from '../github/automation-webhook.ts';
 import { humanReply, type HumanReply } from '../github/comments.ts';
 import { persistInboundComment } from '../runner/inbound-verification.ts';
+import { hasEnabledWorkflowRulesForRepo, persistAutomationEvent } from '../runner/automation-evaluator.ts';
 import { configuredRuntimeHome } from '../config/env.ts';
 import { registerAdminApi } from './admin-api.ts';
 import { withRuntimeLock } from '../migration/runtime-lock.ts';
@@ -104,39 +110,94 @@ export function buildServer(config: ServerConfig, github: GitHubReader | undefin
         return reply.code(502).send({ status: 'processing_failed', delivery_id: delivery });
       }
     }
-    const action = (payload as { action?: unknown } | null)?.action;
-    if (event !== 'pull_request' || !supportedActions.some(supported => supported === action)) {
-      request.log.info({ event, delivery_id: delivery, status: 'ignored' });
-      return { status: 'ignored', event, delivery_id: delivery };
-    }
-    let snapshot;
-    try { snapshot = normalizeSnapshot(payload, delivery, new Date().toISOString()); }
-    catch { return reply.code(400).send({ status: 'invalid_payload', delivery_id: delivery }); }
-    if (snapshot.repository.full_name.toLowerCase() !== config.testRepo.toLowerCase()) {
-      request.log.info({ event, delivery_id: delivery, status: 'ignored', reason: 'outside_phase_1_repo' });
-      return { status: 'ignored', reason: 'outside_phase_1_repo', delivery_id: delivery };
-    }
-    if (!github) return reply.code(503).send({ status: 'github_not_configured', delivery_id: delivery });
-    return withRuntimeLock(config.root ?? config.snapshotRoot, 'shared', false, async () => {
-      let saved;
-      try {
-        saved = await saveSnapshot(config.snapshotRoot, snapshot);
-        const verification = await verifySnapshot(saved.snapshot, github);
-        await saveVerification(saved.path, verification);
-        // Passive events retain historical lab snapshots only. They never dispatch an agent.
-        request.log.info({ event, action, delivery_id: delivery, installation_id: saved.snapshot.installation_id,
-          status: 'snapshot_saved', verification: verification.status, duplicate: saved.duplicate });
-        return { status: 'snapshot_saved', delivery_id: delivery, verification: verification.status, duplicate: saved.duplicate };
-      } catch (error) {
-        const failure = { status: 'processing_failed', checked_at: new Date().toISOString(),
-          http_status: (error as { status?: number }).status ?? null,
-          code: (error as NodeJS.ErrnoException).code ?? null };
-        // Never serialize the SDK error: it may carry authorization headers.
-        request.log.error({ event, delivery_id: delivery, ...failure });
-        if (saved) await saveVerification(saved.path, failure).catch(() => {});
-        return reply.code(502).send({ status: 'processing_failed', delivery_id: delivery });
+    if (event === 'check_suite') {
+      const normalized = normalizeCheckSuiteAutomationEvent(payload, delivery);
+      if (!normalized) {
+        request.log.info({ event, delivery_id: delivery, status: 'ignored' });
+        return { status: 'ignored', event, delivery_id: delivery };
       }
-    });
+      const runtimeRoot = config.root ?? config.snapshotRoot;
+      const enabled = await hasEnabledWorkflowRulesForRepo(runtimeRoot, normalized.repo, ['ci_failed']);
+      if (!enabled) {
+        request.log.info({ event, delivery_id: delivery, status: 'ignored', reason: 'no_enabled_workflow_rules' });
+        return { status: 'ignored', event, reason: 'no_enabled_workflow_rules', delivery_id: delivery };
+      }
+      const stored = await withRuntimeLock(runtimeRoot, 'shared', false,
+        () => persistAutomationEvent(runtimeRoot, normalized));
+      return reply.code(202).send({ status: 'automation_accepted', event_kind: normalized.event_kind, delivery_id: delivery, duplicate: stored.duplicate });
+    }
+    if (event === 'push') {
+      const normalized = normalizePushAutomationEvent(payload, delivery);
+      if (!normalized) {
+        request.log.info({ event, delivery_id: delivery, status: 'ignored' });
+        return { status: 'ignored', event, delivery_id: delivery };
+      }
+      const runtimeRoot = config.root ?? config.snapshotRoot;
+      const enabled = await hasEnabledWorkflowRulesForRepo(runtimeRoot, normalized.repo, ['pr_conflicted']);
+      if (!enabled) {
+        request.log.info({ event, delivery_id: delivery, status: 'ignored', reason: 'no_enabled_workflow_rules' });
+        return { status: 'ignored', event, reason: 'no_enabled_workflow_rules', delivery_id: delivery };
+      }
+      const stored = await withRuntimeLock(runtimeRoot, 'shared', false,
+        () => persistAutomationEvent(runtimeRoot, normalized));
+      return reply.code(202).send({ status: 'automation_accepted', event_kind: normalized.event_kind, delivery_id: delivery, duplicate: stored.duplicate });
+    }
+    const action = (payload as { action?: unknown } | null)?.action;
+    if (event === 'pull_request') {
+      const runtimeRoot = config.root ?? config.snapshotRoot;
+      const automationEvent = normalizePullRequestAutomationEvent(payload, delivery);
+      const automationEnabled = automationEvent
+        ? await hasEnabledWorkflowRulesForRepo(runtimeRoot, automationEvent.repo, ['pr_opened', 'pr_synchronized', 'pr_labeled', 'pr_conflicted'])
+        : false;
+      const isLegacySnapshotAction = supportedActions.some(supported => supported === action);
+      if (!isLegacySnapshotAction) {
+        if (automationEvent && automationEnabled) {
+          const stored = await withRuntimeLock(runtimeRoot, 'shared', false,
+            () => persistAutomationEvent(runtimeRoot, automationEvent));
+          return reply.code(202).send({ status: 'automation_accepted', event_kind: automationEvent.event_kind, delivery_id: delivery, duplicate: stored.duplicate });
+        }
+        request.log.info({ event, delivery_id: delivery, status: 'ignored' });
+        return { status: 'ignored', event, delivery_id: delivery };
+      }
+      let snapshot;
+      try { snapshot = normalizeSnapshot(payload, delivery, new Date().toISOString()); }
+      catch { return reply.code(400).send({ status: 'invalid_payload', delivery_id: delivery }); }
+      const isTestRepo = snapshot.repository.full_name.toLowerCase() === config.testRepo.toLowerCase();
+      if (!isTestRepo) {
+        if (automationEvent && automationEnabled) {
+          const stored = await withRuntimeLock(runtimeRoot, 'shared', false,
+            () => persistAutomationEvent(runtimeRoot, automationEvent));
+          return reply.code(202).send({ status: 'automation_accepted', event_kind: automationEvent.event_kind, delivery_id: delivery, duplicate: stored.duplicate });
+        }
+        request.log.info({ event, delivery_id: delivery, status: 'ignored', reason: 'outside_phase_1_repo' });
+        return { status: 'ignored', reason: 'outside_phase_1_repo', delivery_id: delivery };
+      }
+      if (!github) return reply.code(503).send({ status: 'github_not_configured', delivery_id: delivery });
+      return withRuntimeLock(runtimeRoot, 'shared', false, async () => {
+        let saved;
+        try {
+          saved = await saveSnapshot(config.snapshotRoot, snapshot);
+          const verification = await verifySnapshot(saved.snapshot, github);
+          await saveVerification(saved.path, verification);
+          if (automationEvent && automationEnabled) {
+            await persistAutomationEvent(runtimeRoot, automationEvent);
+          }
+          request.log.info({ event, action, delivery_id: delivery, installation_id: saved.snapshot.installation_id,
+            status: 'snapshot_saved', verification: verification.status, duplicate: saved.duplicate, automation_enqueued: Boolean(automationEvent && automationEnabled) });
+          return { status: 'snapshot_saved', delivery_id: delivery, verification: verification.status, duplicate: saved.duplicate };
+        } catch (error) {
+          const failure = { status: 'processing_failed', checked_at: new Date().toISOString(),
+            http_status: (error as { status?: number }).status ?? null,
+            code: (error as NodeJS.ErrnoException).code ?? null };
+          // Never serialize the SDK error: it may carry authorization headers.
+          request.log.error({ event, delivery_id: delivery, ...failure });
+          if (saved) await saveVerification(saved.path, failure).catch(() => {});
+          return reply.code(502).send({ status: 'processing_failed', delivery_id: delivery });
+        }
+      });
+    }
+    request.log.info({ event, delivery_id: delivery, status: 'ignored' });
+    return { status: 'ignored', event, delivery_id: delivery };
   });
 
   app.post<{ Params: { connectionId: string }; Body: Buffer }>('/gitlab/webhook/:connectionId', async (request, reply) => {

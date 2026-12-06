@@ -5,6 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { patchpawPaths, legacyRuntimePaths } from '../config/paths.ts';
 import type { HumanReply } from '../github/comments.ts';
 import {
+  type AutomationEventKind,
+  type AutomationEventRecord,
+  type AutomationEventStatus,
+  type AutomationTriggerContext,
+  type AutomationTriggerRecord,
+  type AutomationTriggerStatus,
   type InboundRecord,
   type InboundStatus,
   LIFECYCLE_PURPOSES,
@@ -73,6 +79,57 @@ CREATE TABLE IF NOT EXISTS inbound_comment (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbound_due ON inbound_comment(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS automation_event (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  delivery_id TEXT NOT NULL UNIQUE,
+  repo TEXT NOT NULL COLLATE NOCASE,
+  event_kind TEXT NOT NULL CHECK (event_kind IN ('pr_lifecycle', 'check_suite_failed', 'branch_updated')),
+  pr_number INTEGER,
+  branch_ref TEXT,
+  head_sha TEXT,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_event_due ON automation_event(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS automation_trigger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trigger_id TEXT NOT NULL UNIQUE,
+  event_id INTEGER NOT NULL REFERENCES automation_event(id) ON DELETE CASCADE,
+  repo TEXT NOT NULL COLLATE NOCASE,
+  repository_id TEXT NOT NULL,
+  pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+  rule_id TEXT NOT NULL,
+  rule_slug TEXT NOT NULL,
+  rule_display_name TEXT NOT NULL DEFAULT '',
+  trigger_type TEXT NOT NULL,
+  command_id TEXT NOT NULL,
+  command_slash_name TEXT NOT NULL,
+  head_sha TEXT,
+  base_sha TEXT,
+  dedupe_key TEXT,
+  status TEXT NOT NULL CHECK (status IN ('pending_check', 'queued', 'running', 'dispatched', 'skipped', 'failed')),
+  skip_reason TEXT,
+  run_id TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error_json TEXT,
+  context_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_due ON automation_trigger(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_pr_queue ON automation_trigger(repo, pr_number, status, id);
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_dedupe ON automation_trigger(repo, pr_number, rule_id, dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_recent ON automation_trigger(created_at DESC, id DESC);
 `;
 
 type DbArgs = Record<string, string | number | null>;
@@ -168,6 +225,55 @@ function toInbound(row: Row, dbPath: string): { record: InboundRecord; path: str
       created_at: textValue(row, 'created_at'),
       updated_at: textValue(row, 'updated_at'),
     },
+  };
+}
+
+function toAutomationEvent(row: Row): AutomationEventRecord {
+  const prNumberVal = value(row, 'pr_number');
+  return {
+    id: numberValue(row, 'id'),
+    delivery_id: textValue(row, 'delivery_id'),
+    repo: textValue(row, 'repo'),
+    event_kind: textValue(row, 'event_kind') as AutomationEventKind,
+    pr_number: prNumberVal === null || prNumberVal === undefined ? null : Number(prNumberVal),
+    branch_ref: value(row, 'branch_ref') === null ? null : textValue(row, 'branch_ref'),
+    head_sha: value(row, 'head_sha') === null ? null : textValue(row, 'head_sha'),
+    payload: jsonValue<Record<string, unknown>>(row, 'payload_json', {}),
+    status: textValue(row, 'status') as AutomationEventStatus,
+    attempt_count: numberValue(row, 'attempt_count'),
+    next_attempt_at: textValue(row, 'next_attempt_at'),
+    last_error: optionalJsonValue<SafeCommunicationError>(row, 'last_error_json'),
+    created_at: textValue(row, 'created_at'),
+    updated_at: textValue(row, 'updated_at'),
+  };
+}
+
+function toAutomationTrigger(row: Row): AutomationTriggerRecord {
+  return {
+    id: numberValue(row, 'id'),
+    trigger_id: textValue(row, 'trigger_id'),
+    event_id: numberValue(row, 'event_id'),
+    repo: textValue(row, 'repo'),
+    repository_id: textValue(row, 'repository_id'),
+    pr_number: numberValue(row, 'pr_number'),
+    rule_id: textValue(row, 'rule_id'),
+    rule_slug: textValue(row, 'rule_slug'),
+    rule_display_name: textValue(row, 'rule_display_name'),
+    trigger_type: textValue(row, 'trigger_type'),
+    command_id: textValue(row, 'command_id'),
+    command_slash_name: textValue(row, 'command_slash_name'),
+    head_sha: value(row, 'head_sha') === null ? null : textValue(row, 'head_sha'),
+    base_sha: value(row, 'base_sha') === null ? null : textValue(row, 'base_sha'),
+    dedupe_key: value(row, 'dedupe_key') === null ? null : textValue(row, 'dedupe_key'),
+    status: textValue(row, 'status') as AutomationTriggerStatus,
+    skip_reason: value(row, 'skip_reason') === null ? null : textValue(row, 'skip_reason'),
+    run_id: value(row, 'run_id') === null ? null : textValue(row, 'run_id'),
+    attempt_count: numberValue(row, 'attempt_count'),
+    next_attempt_at: textValue(row, 'next_attempt_at'),
+    last_error: optionalJsonValue<SafeCommunicationError>(row, 'last_error_json'),
+    context: jsonValue<AutomationTriggerContext>(row, 'context_json', { event_delivery_id: '', event_kind: 'pr_lifecycle' }),
+    created_at: textValue(row, 'created_at'),
+    updated_at: textValue(row, 'updated_at'),
   };
 }
 
@@ -356,6 +462,12 @@ export class CommunicationStore {
       UNION ALL
       SELECT next_attempt_at FROM inbound_comment
       WHERE status IN ('pending_verification', 'verified')
+      UNION ALL
+      SELECT next_attempt_at FROM automation_event
+      WHERE status = 'pending'
+      UNION ALL
+      SELECT next_attempt_at FROM automation_trigger
+      WHERE status = 'pending_check'
     ) SELECT MIN(deadline) AS deadline FROM deadlines WHERE deadline IS NOT NULL`);
     return result.rows[0] && value(result.rows[0], 'deadline') !== null
       ? String(value(result.rows[0], 'deadline')) : undefined;
@@ -494,6 +606,355 @@ export class CommunicationStore {
       WHERE repo = :repo AND pr_number = :pr_number`, { repo, pr_number: prNumber });
     const current = result.rows[0] ? value(result.rows[0], 'max_comment_id') : null;
     return current === null || current === undefined ? 0 : Number(current);
+  }
+
+  async insertAutomationEvent(input: {
+    deliveryId: string;
+    repo: string;
+    eventKind: AutomationEventKind;
+    prNumber?: number | null;
+    branchRef?: string | null;
+    headSha?: string | null;
+    payload: Record<string, unknown>;
+    now?: string;
+  }): Promise<{ record: AutomationEventRecord; duplicate: boolean }> {
+    const now = input.now ?? isoNow();
+    const existing = await this.getAutomationEventByDeliveryId(input.deliveryId);
+    if (existing) return { record: existing, duplicate: true };
+    await this.execute(
+      `INSERT INTO automation_event(
+        delivery_id, repo, event_kind, pr_number, branch_ref, head_sha, payload_json, status, attempt_count, next_attempt_at, last_error_json, created_at, updated_at
+      ) VALUES (:delivery_id, :repo, :event_kind, :pr_number, :branch_ref, :head_sha, :payload_json, 'pending', 0, :now, NULL, :now, :now)
+      ON CONFLICT(delivery_id) DO NOTHING`,
+      {
+        delivery_id: input.deliveryId,
+        repo: input.repo,
+        event_kind: input.eventKind,
+        pr_number: input.prNumber ?? null,
+        branch_ref: input.branchRef ?? null,
+        head_sha: input.headSha ?? null,
+        payload_json: JSON.stringify(input.payload),
+        now,
+      },
+    );
+    const record = (await this.getAutomationEventByDeliveryId(input.deliveryId))!;
+    return { record, duplicate: false };
+  }
+
+  async getAutomationEventByDeliveryId(deliveryId: string) {
+    const result = await this.execute('SELECT * FROM automation_event WHERE delivery_id = :delivery_id', { delivery_id: deliveryId });
+    return result.rows[0] ? toAutomationEvent(result.rows[0]) : undefined;
+  }
+
+  async listDueAutomationEvents(now = isoNow(), limit = 25) {
+    const result = await this.execute(
+      `SELECT * FROM automation_event
+       WHERE status = 'pending' AND next_attempt_at <= :now
+       ORDER BY next_attempt_at, id LIMIT :limit`,
+      { now, limit },
+    );
+    return result.rows.map(toAutomationEvent);
+  }
+
+  async markAutomationEventCompleted(deliveryId: string, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_event SET status = 'completed', last_error_json = NULL, updated_at = :now
+       WHERE delivery_id = :delivery_id`,
+      { delivery_id: deliveryId, now },
+    );
+    return this.getAutomationEventByDeliveryId(deliveryId);
+  }
+
+  async markAutomationEventRetry(deliveryId: string, error: SafeCommunicationError, nextAttemptAt: string, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_event SET status = 'pending', attempt_count = attempt_count + 1,
+         next_attempt_at = :next_attempt_at, last_error_json = :error_json, updated_at = :now
+       WHERE delivery_id = :delivery_id AND status = 'pending'`,
+      { delivery_id: deliveryId, next_attempt_at: nextAttemptAt, error_json: JSON.stringify(error), now },
+    );
+    return this.getAutomationEventByDeliveryId(deliveryId);
+  }
+
+  async markAutomationEventFailed(deliveryId: string, error: SafeCommunicationError, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_event SET status = 'failed', last_error_json = :error_json, updated_at = :now
+       WHERE delivery_id = :delivery_id`,
+      { delivery_id: deliveryId, error_json: JSON.stringify(error), now },
+    );
+    return this.getAutomationEventByDeliveryId(deliveryId);
+  }
+
+  async insertAutomationTrigger(input: {
+    triggerId: string;
+    eventId: number;
+    repo: string;
+    repositoryId: string;
+    prNumber: number;
+    ruleId: string;
+    ruleSlug: string;
+    ruleDisplayName: string;
+    triggerType: string;
+    commandId: string;
+    commandSlashName: string;
+    headSha?: string | null;
+    baseSha?: string | null;
+    dedupeKey?: string | null;
+    status?: AutomationTriggerStatus;
+    skipReason?: string | null;
+    nextAttemptAt?: string;
+    context: AutomationTriggerContext;
+    now?: string;
+  }): Promise<AutomationTriggerRecord> {
+    const now = input.now ?? isoNow();
+    const status = input.status ?? 'pending_check';
+    const nextAttemptAt = input.nextAttemptAt ?? now;
+    await this.execute(
+      `INSERT INTO automation_trigger(
+        trigger_id, event_id, repo, repository_id, pr_number, rule_id, rule_slug, rule_display_name, trigger_type,
+        command_id, command_slash_name, head_sha, base_sha, dedupe_key, status, skip_reason, run_id,
+        attempt_count, next_attempt_at, last_error_json, context_json, created_at, updated_at
+      ) VALUES (
+        :trigger_id, :event_id, :repo, :repository_id, :pr_number, :rule_id, :rule_slug, :rule_display_name, :trigger_type,
+        :command_id, :command_slash_name, :head_sha, :base_sha, :dedupe_key, :status, :skip_reason, NULL,
+        0, :next_attempt_at, NULL, :context_json, :now, :now
+      )`,
+      {
+        trigger_id: input.triggerId,
+        event_id: input.eventId,
+        repo: input.repo,
+        repository_id: input.repositoryId,
+        pr_number: input.prNumber,
+        rule_id: input.ruleId,
+        rule_slug: input.ruleSlug,
+        rule_display_name: input.ruleDisplayName,
+        trigger_type: input.triggerType,
+        command_id: input.commandId,
+        command_slash_name: input.commandSlashName,
+        head_sha: input.headSha ?? null,
+        base_sha: input.baseSha ?? null,
+        dedupe_key: input.dedupeKey ?? null,
+        status,
+        skip_reason: input.skipReason ?? null,
+        next_attempt_at: nextAttemptAt,
+        context_json: JSON.stringify(input.context),
+        now,
+      },
+    );
+    return (await this.getAutomationTrigger(input.triggerId))!;
+  }
+
+  async getAutomationTrigger(triggerId: string) {
+    const result = await this.execute('SELECT * FROM automation_trigger WHERE trigger_id = :trigger_id', { trigger_id: triggerId });
+    return result.rows[0] ? toAutomationTrigger(result.rows[0]) : undefined;
+  }
+
+  async listDueAutomationTriggerChecks(now = isoNow(), limit = 25) {
+    const result = await this.execute(
+      `SELECT * FROM automation_trigger
+       WHERE status = 'pending_check' AND next_attempt_at <= :now
+       ORDER BY next_attempt_at, id LIMIT :limit`,
+      { now, limit },
+    );
+    return result.rows.map(toAutomationTrigger);
+  }
+
+  async hasActiveOrDispatchedDedupe(repo: string, prNumber: number, ruleId: string, dedupeKey: string, excludeTriggerId?: string) {
+    const result = await this.execute(
+      `SELECT 1 FROM automation_trigger
+       WHERE repo = :repo AND pr_number = :pr_number AND rule_id = :rule_id AND dedupe_key = :dedupe_key
+         AND status IN ('queued', 'running', 'dispatched')
+         AND (:exclude_trigger_id IS NULL OR trigger_id <> :exclude_trigger_id)
+       LIMIT 1`,
+      { repo, pr_number: prNumber, rule_id: ruleId, dedupe_key: dedupeKey, exclude_trigger_id: excludeTriggerId ?? null },
+    );
+    return result.rows.length > 0;
+  }
+
+  async countRuleRunsForPr(repo: string, prNumber: number, ruleId: string, excludeTriggerId?: string) {
+    const result = await this.execute(
+      `SELECT COUNT(*) AS count FROM automation_trigger
+       WHERE repo = :repo AND pr_number = :pr_number AND rule_id = :rule_id
+         AND status IN ('queued', 'running', 'dispatched')
+         AND (:exclude_trigger_id IS NULL OR trigger_id <> :exclude_trigger_id)`,
+      { repo, pr_number: prNumber, rule_id: ruleId, exclude_trigger_id: excludeTriggerId ?? null },
+    );
+    return Number(result.rows[0] ? value(result.rows[0], 'count') ?? 0 : 0);
+  }
+
+  async latestRuleRunAtForPr(repo: string, prNumber: number, ruleId: string, excludeTriggerId?: string) {
+    const result = await this.execute(
+      `SELECT MAX(updated_at) AS latest_at FROM automation_trigger
+       WHERE repo = :repo AND pr_number = :pr_number AND rule_id = :rule_id
+         AND status IN ('queued', 'running', 'dispatched')
+         AND (:exclude_trigger_id IS NULL OR trigger_id <> :exclude_trigger_id)`,
+      { repo, pr_number: prNumber, rule_id: ruleId, exclude_trigger_id: excludeTriggerId ?? null },
+    );
+    const raw = result.rows[0] ? value(result.rows[0], 'latest_at') : null;
+    return raw === null || raw === undefined ? null : String(raw);
+  }
+
+  async markAutomationTriggerRetryCheck(triggerId: string, error: SafeCommunicationError | null, nextAttemptAt: string, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_trigger SET status = 'pending_check', attempt_count = attempt_count + 1,
+         next_attempt_at = :next_attempt_at, last_error_json = :error_json, updated_at = :now
+       WHERE trigger_id = :trigger_id AND status = 'pending_check'`,
+      { trigger_id: triggerId, next_attempt_at: nextAttemptAt, error_json: error ? JSON.stringify(error) : null, now },
+    );
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async markAutomationTriggerQueued(
+    triggerId: string,
+    patch: {
+      headSha: string;
+      baseSha: string;
+      dedupeKey: string;
+      context?: AutomationTriggerContext;
+    },
+    now = isoNow(),
+  ) {
+    const current = await this.getAutomationTrigger(triggerId);
+    if (!current || current.status !== 'pending_check') return current;
+    if (await this.hasActiveOrDispatchedDedupe(current.repo, current.pr_number, current.rule_id, patch.dedupeKey, triggerId)) {
+      return this.markAutomationTriggerSkipped(triggerId, 'deduped', {
+        headSha: patch.headSha,
+        baseSha: patch.baseSha,
+        dedupeKey: patch.dedupeKey,
+        context: patch.context,
+      }, now);
+    }
+    await this.execute(
+      `UPDATE automation_trigger SET status = 'queued', head_sha = :head_sha, base_sha = :base_sha,
+         dedupe_key = :dedupe_key, skip_reason = NULL, last_error_json = NULL,
+         context_json = COALESCE(:context_json, context_json), next_attempt_at = :now, updated_at = :now
+       WHERE trigger_id = :trigger_id AND status = 'pending_check'`,
+      {
+        trigger_id: triggerId,
+        head_sha: patch.headSha,
+        base_sha: patch.baseSha,
+        dedupe_key: patch.dedupeKey,
+        context_json: patch.context ? JSON.stringify(patch.context) : null,
+        now,
+      },
+    );
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async markAutomationTriggerSkipped(
+    triggerId: string,
+    skipReason: string,
+    patch: {
+      headSha?: string | null;
+      baseSha?: string | null;
+      dedupeKey?: string | null;
+      context?: AutomationTriggerContext;
+    } = {},
+    now = isoNow(),
+  ) {
+    await this.execute(
+      `UPDATE automation_trigger SET status = 'skipped', skip_reason = :skip_reason,
+         head_sha = COALESCE(:head_sha, head_sha), base_sha = COALESCE(:base_sha, base_sha),
+         dedupe_key = COALESCE(:dedupe_key, dedupe_key),
+         context_json = COALESCE(:context_json, context_json),
+         last_error_json = NULL, updated_at = :now
+       WHERE trigger_id = :trigger_id AND status IN ('pending_check', 'queued', 'running')`,
+      {
+        trigger_id: triggerId,
+        skip_reason: skipReason,
+        head_sha: patch.headSha ?? null,
+        base_sha: patch.baseSha ?? null,
+        dedupe_key: patch.dedupeKey ?? null,
+        context_json: patch.context ? JSON.stringify(patch.context) : null,
+        now,
+      },
+    );
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async markAutomationTriggerFailed(triggerId: string, error: SafeCommunicationError, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_trigger SET status = 'failed', last_error_json = :error_json, updated_at = :now
+       WHERE trigger_id = :trigger_id AND status IN ('pending_check', 'queued', 'running')`,
+      { trigger_id: triggerId, error_json: JSON.stringify(error), now },
+    );
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async hasQueuedAutomationTriggers(repo: string, prNumber: number) {
+    const result = await this.execute(
+      `SELECT 1 FROM automation_trigger WHERE repo = :repo AND pr_number = :pr_number AND status = 'queued' LIMIT 1`,
+      { repo, pr_number: prNumber },
+    );
+    return result.rows.length > 0;
+  }
+
+  async listQueuedAutomationTriggerHeads(limit = 25) {
+    const result = await this.execute(
+      `WITH heads AS (
+         SELECT MIN(id) AS id FROM automation_trigger WHERE status = 'queued' GROUP BY repo, pr_number
+       )
+       SELECT t.* FROM automation_trigger t JOIN heads h ON h.id = t.id
+       ORDER BY t.id ASC LIMIT :limit`,
+      { limit },
+    );
+    return result.rows.map(toAutomationTrigger);
+  }
+
+  async claimNextQueuedAutomationTrigger(repo: string, prNumber: number, now = isoNow()) {
+    const next = await this.execute(
+      `SELECT trigger_id FROM automation_trigger
+       WHERE repo = :repo AND pr_number = :pr_number AND status = 'queued'
+       ORDER BY id ASC LIMIT 1`,
+      { repo, pr_number: prNumber },
+    );
+    if (!next.rows[0]) return undefined;
+    const triggerId = textValue(next.rows[0], 'trigger_id');
+    const updated = await this.execute(
+      `UPDATE automation_trigger SET status = 'running', updated_at = :now
+       WHERE trigger_id = :trigger_id AND status = 'queued'`,
+      { trigger_id: triggerId, now },
+    );
+    if (!updated.rowsAffected) return undefined;
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async markAutomationTriggerDispatched(triggerId: string, runId: string, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_trigger SET status = 'dispatched', run_id = :run_id, updated_at = :now
+       WHERE trigger_id = :trigger_id AND status IN ('queued', 'running')`,
+      { trigger_id: triggerId, run_id: runId, now },
+    );
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async requeueAutomationTrigger(triggerId: string, now = isoNow()) {
+    await this.execute(
+      `UPDATE automation_trigger SET status = 'queued', updated_at = :now
+       WHERE trigger_id = :trigger_id AND status = 'running'`,
+      { trigger_id: triggerId, now },
+    );
+    return this.getAutomationTrigger(triggerId);
+  }
+
+  async listAutomationTriggers(filters: {
+    repo?: string;
+    repositoryId?: string;
+    ruleId?: string;
+    status?: AutomationTriggerStatus;
+    limit?: number;
+  } = {}) {
+    const where: string[] = [];
+    const args: DbArgs = { limit: Math.max(1, Math.min(filters.limit ?? 50, 200)) };
+    if (filters.repo) { where.push('repo = :repo'); args.repo = filters.repo; }
+    if (filters.repositoryId) { where.push('repository_id = :repository_id'); args.repository_id = filters.repositoryId; }
+    if (filters.ruleId) { where.push('rule_id = :rule_id'); args.rule_id = filters.ruleId; }
+    if (filters.status) { where.push('status = :status'); args.status = filters.status; }
+    const result = await this.execute(
+      `SELECT * FROM automation_trigger ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY created_at DESC, id DESC LIMIT :limit`,
+      args,
+    );
+    return result.rows.map(toAutomationTrigger);
   }
 }
 
