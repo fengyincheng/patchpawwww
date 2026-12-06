@@ -75,6 +75,14 @@ export interface WritebackRequest {
   guard: () => Promise<void>;
   /** Record the run's transition before the remote mutation, so a crash is recoverable. */
   beforePush: (candidateSha: string) => Promise<void>;
+  /** Optional retry delays (ms) when waiting for SCM API read-after-push eventual consistency. */
+  confirmRetryDelaysMs?: number[];
+}
+
+const DEFAULT_CONFIRM_RETRY_DELAYS_MS = [500, 1000, 2000, 3000];
+
+function delayMs(ms: number) {
+  return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
 async function assertCurrentChangeRequest(request: WritebackRequest, expectedHead: string) {
@@ -86,6 +94,36 @@ async function assertCurrentChangeRequest(request: WritebackRequest, expectedHea
   if (!stateOpen || !sameTarget || !sameSource) {
     throw new Error(`Change request head, target, source, or state changed during writeback: ${JSON.stringify({
       expected: { head: expectedHead, base: request.expectedBaseSha, base_ref: request.baseRef, head_ref: request.headRef, head_repo: request.headRepo },
+      actual: { head: current.source.sha, base: current.target.sha, base_ref: current.target.ref, head_ref: current.source.ref,
+        head_repo: current.source.pathWithNamespace, state: current.state },
+    })}`);
+  }
+}
+
+async function confirmPushedChangeRequest(request: WritebackRequest, commitSha: string, previousHead: string) {
+  const delays = request.confirmRetryDelaysMs ?? DEFAULT_CONFIRM_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    const current = await request.scm.readChangeRequest(request.projectId, request.changeRequestNumber, { allowClosed: true });
+    const stateOpen = current.state === 'open' || current.state === 'opened';
+    const sameTarget = current.target.sha === request.expectedBaseSha && current.target.ref === request.baseRef;
+    const sameRefAndRepo = current.source.ref === request.headRef
+      && current.source.pathWithNamespace.toLowerCase() === request.headRepo.toLowerCase();
+    if (stateOpen && sameTarget && sameRefAndRepo && current.source.sha === commitSha) return;
+    // GitHub/GitLab REST APIs can lag a freshly pushed Git ref by ~1-3 seconds.
+    // Retry briefly ONLY when the remote still shows `previousHead` with all other facts intact.
+    if (stateOpen && sameTarget && sameRefAndRepo && current.source.sha === previousHead && attempt < delays.length) {
+      request.trace.emit('repair_push_confirm_retry', {
+        attempt: attempt + 1,
+        expected_head: commitSha,
+        observed_head: current.source.sha,
+        delay_ms: delays[attempt],
+      });
+      await delayMs(delays[attempt]);
+      await request.guard();
+      continue;
+    }
+    throw new Error(`Change request head, target, source, or state changed during writeback: ${JSON.stringify({
+      expected: { head: commitSha, base: request.expectedBaseSha, base_ref: request.baseRef, head_ref: request.headRef, head_repo: request.headRepo },
       actual: { head: current.source.sha, base: current.target.sha, base_ref: current.target.ref, head_ref: current.source.ref,
         head_repo: current.source.pathWithNamespace, state: current.state },
     })}`);
@@ -125,7 +163,7 @@ export async function performWriteback(request: WritebackRequest): Promise<Write
   trace.emit('repair_push', { kind: request.kind, sha: commitSha, branch: request.headRef });
   // Confirmation reads the remote back: a push whose acknowledgement was lost is not a push we
   // can claim, and the next reader of `state.current_head_sha` must be able to trust it.
-  await assertCurrentChangeRequest(request, commitSha);
+  await confirmPushedChangeRequest(request, commitSha, previousHead);
   trace.emit('repair_push_confirmed', { sha: commitSha, previous_head: previousHead });
   workspace.mergePending = false; workspace.unmerged = [];
   return { previousHead, commitSha, confirmedRemoteHead: commitSha };

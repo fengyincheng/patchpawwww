@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fixture, type Fixture } from './helpers/pr-fixture.ts';
 import { git } from '../src/workspace/git.ts';
 import { runPullRequest } from '../src/runner/pull-request.ts';
+import { hasRunnableWork } from '../src/runner/runnable.ts';
 import { readPaused } from '../src/runner/resume.ts';
 import { readState, statePath } from '../src/runner/state.ts';
 import { saveHumanReply } from '../src/runner/human-feedback.ts';
@@ -291,6 +292,8 @@ test('generic Approval Plan rejects bot approval without changing the plan or st
   assert.equal((await git(f.remote, ['rev-parse', 'feature'])).stdout.trim(), initialHead);
   assert.equal((await readCurrentApprovalPlan(path))?.plan.status, 'published');
   assert.match(String((result as any).reason), /Bot|bot/);
+  // Rejected /approval comment must be retired so scripts/run-pr.ts never loops on it.
+  assert.equal(await hasRunnableWork(f.root, 'owner/lab', 7), false);
 });
 
 test('generic Approval Plan fails closed for fork writeback before Agent or remote mutation', async t => {

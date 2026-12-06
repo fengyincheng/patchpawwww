@@ -154,6 +154,16 @@ async function openInitializedControlPlaneDb(root: string) {
 
 /** Converge schema/migrations before a worker acquires the runtime shared lock. */
 export async function prepareControlPlaneDb(root: string) {
+  try {
+    // Fast path: if the control-plane DB is already at the current schema version,
+    // verify under the shared runtime lock so concurrent PR workers do not serialize
+    // behind an unnecessary exclusive migration lock.
+    const prepared = await openPreparedControlPlaneDb(root);
+    prepared.close();
+    return;
+  } catch {
+    // Missing DB or older schema version requires exclusive migration below.
+  }
   const db = await openInitializedControlPlaneDb(root);
   db.close();
 }

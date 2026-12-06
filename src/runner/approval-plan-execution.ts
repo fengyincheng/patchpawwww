@@ -172,6 +172,9 @@ export async function claimApprovalPlan(input: ApprovalPlanExecutionInput): Prom
     return { handled: false, claim };
   } catch (error) {
     const rejection = error instanceof CommandApprovalRejected ? error : new CommandApprovalRejected('approval_invalid', error instanceof Error ? error.message : String(error));
+    if (triggeringComment) {
+      state.handled_comment_ids = [...new Set([...(state.handled_comment_ids ?? []), triggeringComment.comment_id])];
+    }
     const retired = ['git_facts_changed', 'workspace_changed', 'fork_writeback_unsupported', 'pr_closed'].includes(rejection.code);
     await updateApprovalPlan(path, currentApprovalPlan.plan.plan_revision, { status: retired ? 'stale' : 'published' });
     return { handled: true, result: await finish(retired ? 'stale' : 'needs_human',
