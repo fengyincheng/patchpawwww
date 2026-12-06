@@ -23,7 +23,7 @@ async function localAssets(): Promise<FrontendAssets> {
   const css = await readFile(resolve(distRoot, cssPath.slice(1)));
   const js = await readFile(resolve(distRoot, jsPath.slice(1)));
   const stack = css.toString().match(/--sans:\s*([^;}]+)/)?.[1]?.trim();
-  assert.equal(stack?.split(',')[0]?.trim(), 'Geist', 'built CSS does not select Geist first');
+  assert.equal(stack?.split(',')[0]?.trim().replace(/^["']|["']$/g, ''), 'Plus Jakarta Sans', 'built CSS does not select Plus Jakarta Sans first');
   return { cssPath, jsPath, css, js };
 }
 
