@@ -26,14 +26,16 @@ import {
   type SkillPayload,
 } from './api.js';
 import { I18nProvider, useI18n, type MessageKey } from './i18n.js';
+import { TraceStudio } from './TraceStudio.js';
 
-type Section = 'repositories' | 'public-prompts' | 'public-skills' | 'models' | 'workflow' | 'settings';
+type Section = 'repositories' | 'traces' | 'public-prompts' | 'public-skills' | 'models' | 'workflow' | 'settings';
 type RepoTab = 'overview' | 'prompts' | 'skills' | 'commands' | 'conversation';
-type Route = { section: Section; repo?: string; tab?: RepoTab };
+type Route = { section: Section; repo?: string; tab?: RepoTab; runId?: string };
 type Theme = 'light' | 'dark';
 type Tone = 'accent' | 'sage' | 'slate' | 'ochre' | 'plum' | 'danger' | 'neutral';
 type IconName =
   | 'repo'
+  | 'trace'
   | 'file'
   | 'spark'
   | 'cube'
@@ -105,10 +107,21 @@ function parseRoute(): Route {
       tab: tab && ['overview', 'prompts', 'skills', 'commands', 'conversation'].includes(tab) ? tab : 'commands',
     };
   }
+  if (parts[0] === 'traces') {
+    let runId = parts[1];
+    if (runId) {
+      try {
+        runId = decodeURIComponent(runId);
+      } catch {
+        /* malformed deep link handled gracefully */
+      }
+    }
+    return { section: 'traces', ...(runId ? { runId } : {}) };
+  }
   const section = parts[0] as Section | undefined;
   return {
     section:
-      section && ['repositories', 'public-prompts', 'public-skills', 'models', 'workflow', 'settings'].includes(section)
+      section && ['repositories', 'traces', 'public-prompts', 'public-skills', 'models', 'workflow', 'settings'].includes(section)
         ? section
         : 'repositories',
   };
@@ -132,6 +145,7 @@ function useRoute() {
 function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, string> = {
     repo: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5v-13ZM4 17.5A2.5 2.5 0 0 1 6.5 15H20',
+    trace: 'M3 12h4l2.5-6 4 12 2.5-6H21',
     file: 'M6 3h9l5 5v13H6zM15 3v5h5M9 13h6M9 17h4',
     spark: 'M12 3l2.2 6.2L20.5 11l-6.3 1.8L12 19l-2.2-6.2L3.5 11l6.3-1.8Z',
     cube: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5L12 12l8-4.5M12 12v9',
@@ -765,6 +779,7 @@ function Console({
 
   const navItems: Array<{ href: string; active: boolean; icon: IconName; label: string; tag?: string }> = [
     { href: '/repositories', active: route.section === 'repositories', icon: 'repo', label: t('repositories') },
+    { href: '/traces', active: route.section === 'traces', icon: 'trace', label: t('traces') },
     { href: '/public-prompts', active: route.section === 'public-prompts', icon: 'file', label: t('publicPrompts') },
     { href: '/public-skills', active: route.section === 'public-skills', icon: 'spark', label: t('publicSkills') },
     { href: '/models', active: route.section === 'models', icon: 'cube', label: t('models') },
@@ -919,8 +934,8 @@ function Console({
         </div>
       )}
 
-      <main id="main-content" className="workspace">
-        {Boolean(repoError) && (
+      <main id="main-content" className={route.section === 'traces' ? 'workspace workspace-trace' : 'workspace'}>
+        {Boolean(repoError) && route.section !== 'traces' && (
           <div className="inline-alert">
             <span>{repoError instanceof Error ? repoError.message : t('repositoryListUnavailable')}</span>
             <button type="button" onClick={() => void refreshRepositories()}>
@@ -929,7 +944,13 @@ function Console({
           </div>
         )}
 
-        {route.repo ? (
+        {route.section === 'traces' ? (
+          <TraceStudio
+            initialRunId={route.runId}
+            onSelectRunId={runId => window.history.replaceState({}, '', `/traces/${encodeURIComponent(runId)}`)}
+            onToast={setToast}
+          />
+        ) : route.repo ? (
           <RepositoryPage
             repo={currentRepo}
             repoKey={route.repo}

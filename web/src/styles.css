@@ -1546,6 +1546,9 @@ textarea.input, .textarea { min-height: 82px; resize: vertical; }
 
 @media (max-width: 1120px) {
   .brand-divider, .brand-context, .brand-accent-note { display: none; }
+  .masthead-row { gap: 10px; padding: 0 16px; }
+  .top-nav { gap: 2px; }
+  .top-nav-btn { padding: 6px 8px; gap: 5px; font-size: var(--text-sm); }
 }
 
 @media (max-width: 1080px) {
