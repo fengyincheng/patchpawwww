@@ -15,11 +15,21 @@ import { Trace } from '../harness/trace.ts';
 import { providerError } from '../harness/retry.ts';
 import { seedContext } from '../harness/context/seed.ts';
 import { budget } from '../harness/budget.ts';
-import { claimRun, statePath, writeState, readState, workerStatus, type RunState } from './state.ts';
+import {
+  liveActiveRuns,
+  projectTopLevelActiveFields,
+  statePath,
+  updatePrState,
+  writePerRunState,
+  readState,
+  type ActiveRunLease,
+  type RunState,
+} from './state.ts';
+import { claimPrExecution } from './pr-claim.ts';
 import { readArtifact, reviewCheckpoint } from './review-lifecycle.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import { recoverLockedRun, reviewConnection } from './recovery.ts';
-import { humanFeedback, hasHumanReplies } from './human-feedback.ts';
+import { humanFeedback, humanFeedbackForClaimedComment, hasHumanReplies } from './human-feedback.ts';
 import { parsePRIntent } from './command.ts';
 import { runClose } from './close.ts';
 import { HumanHelpRequested } from '../tasks/human-help.ts';
@@ -106,18 +116,75 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     return runGitLabMergeRequest(config, repo, number);
   }
   const path = statePath(patchpawPaths(config.root).state, repo, number);
-  if (workerStatus(await readState(path)) === 'running') return { status: 'already_running' };
-  if (!await hasRunnableWork(config.root, repo, number)) return { status: 'mention_required' };
-  const release = await claimRun(path);
-  if (!release) return { status: 'already_running' };
-  const github = scmContext ? undefined : (() => {
+  const runsRoot = patchpawPaths(config.root).runs;
+  const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
+  const createTrace = () => {
+    const instance = new Trace(join(runsRoot, runId));
+    if (config.privateKey) instance.secret(config.privateKey);
+    return instance;
+  };
+  let github: ReturnType<typeof createGitHub> | undefined;
+  const resolveGithub = () => {
+    if (scmContext) return undefined;
+    if (github) return github;
     if (config.appId === undefined || !config.privateKey) throw new Error('GitHub App configuration is unavailable');
-    return createGitHub({ appId: config.appId, privateKey: config.privateKey });
-  })();
-  let controlPlane: ControlPlaneDb | undefined = config.controlPlaneDb;
-  let ownsControlPlane = false;
+    github = createGitHub({ appId: config.appId, privateKey: config.privateKey });
+    return github;
+  };
   let botLogin = scmContext?.adapter.botLogin ?? config.botLogin ?? (config.appSlug ? `${config.appSlug}[bot]` : '');
   let appSlug = config.appSlug ?? config.botLogin?.replace(/\[bot\]$/, '');
+  const projectId = scmContext?.projectId ?? repo;
+  const entryConnection = scmContext?.connection ?? (async (): Promise<OutboundConnection> => {
+    const gh = resolveGithub();
+    if (!gh) throw new Error('GitHub connection is unavailable');
+    const [owner, name] = repo.split('/');
+    const { data: installation } = await gh.app.rest.apps.getRepoInstallation({ owner, repo: name });
+    return { client: gh.installation(installation.id), botLogin };
+  });
+
+  const placeholderState = createRunState({
+    repo,
+    pr_number: number,
+    run_id: runId,
+    current_head_sha: '',
+    repair_attempts: 0,
+    last_patchpaw_commit: null,
+    active: false,
+    pid: process.pid,
+  }, 'inspect');
+
+  const claim = await claimPrExecution({
+    root: config.root,
+    repo,
+    prNumber: number,
+    path,
+    runId,
+    controlPlaneDb: config.controlPlaneDb,
+    botLogin,
+    appSlug,
+    refuseClose: comment => refuseCloseOnActiveTask({
+      root: config.root,
+      repo,
+      prNumber: number,
+      runId,
+      statePath: path,
+      state: placeholderState,
+      trace: createTrace(),
+      projectId,
+      botLogin,
+      connection: entryConnection,
+      comment,
+    }),
+  });
+  if (claim.kind === 'nothing_to_run') return { status: 'mention_required' };
+  if (claim.kind === 'already_running') return { status: 'already_running' };
+  if (claim.kind === 'close_refused_active_worker') return { status: 'close_refused_active_worker' };
+
+  const lockMode = claim.lockMode;
+  const release = claim.releaseLock;
+  const baselineHandledIds = claim.baselineHandledIds;
+  let controlPlane: ControlPlaneDb | undefined = config.controlPlaneDb;
+  let ownsControlPlane = false;
   let recoveryTarget: string | undefined;
   let priorConflictProposal: RunState['conflict_proposal'];
   let approvalRecovery: ConflictApprovalRecord | undefined;
@@ -127,61 +194,71 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
   let genericApprovalRecovery: Awaited<ReturnType<typeof readUnfinishedApprovalPlanClaim>> = null;
   let priorClose: Pick<RunState, 'closed_through_comment_id' | 'close_start_notice_id' | 'close_comment_id' | 'close_mentions' | 'completion_notice_id' | 'completion_notice_status' | 'pending_close_refusal'> | undefined;
   let closeResult: Awaited<ReturnType<typeof runClose>> | undefined;
-  const projectId = scmContext?.projectId ?? repo;
-  let entryConnection: (() => Promise<OutboundConnection>) | undefined;
-  try {
-    entryConnection = scmContext?.connection ?? (async (): Promise<OutboundConnection> => {
-      if (!github) throw new Error('GitHub connection is unavailable');
-      const [owner, name] = repo.split('/');
-      const { data: installation } = await github.app.rest.apps.getRepoInstallation({ owner, repo: name });
-      return { client: github.installation(installation.id), botLogin };
-    });
-    const entry = await prepareEntryLifecycle({ config, resolveConnection: entryConnection,
-      repo, prNumber: number, path, appSlug, botLogin, projectId });
-    appSlug = entry.appSlug;
-    botLogin = entry.botLogin;
-    closeResult = entry.closeResult;
-    recoveryTarget = entry.recoveryTarget;
-    priorClose = entry.priorClose;
-    priorConflictProposal = entry.priorConflictProposal;
+  let leaseRegistered = lockMode === 'shared';
 
-  } catch (error) {
-    await release(); throw error;
+  const extractPriorClose = (source: RunState | null): typeof priorClose => {
+    if (!source) return undefined;
+    const { closed_through_comment_id, close_start_notice_id, close_comment_id, close_mentions, completion_notice_id, completion_notice_status, pending_close_refusal } = source;
+    if (closed_through_comment_id === undefined && close_start_notice_id === undefined && close_comment_id === undefined
+      && close_mentions === undefined && completion_notice_id === undefined && completion_notice_status === undefined && pending_close_refusal === undefined) {
+      return undefined;
+    }
+    return { closed_through_comment_id, close_start_notice_id, close_comment_id, close_mentions, completion_notice_id, completion_notice_status, pending_close_refusal };
+  };
+
+  if (lockMode === 'exclusive') {
+    try {
+      const entry = await prepareEntryLifecycle({ config, resolveConnection: entryConnection,
+        repo, prNumber: number, path, appSlug, botLogin, projectId });
+      appSlug = entry.appSlug;
+      botLogin = entry.botLogin;
+      closeResult = entry.closeResult;
+      recoveryTarget = entry.recoveryTarget;
+      priorClose = entry.priorClose;
+      priorConflictProposal = entry.priorConflictProposal;
+    } catch (error) {
+      await release(); throw error;
+    }
+    if (closeResult) {
+      try { return closeResult; }
+      finally { await release(); }
+    }
+    if (recoveryTarget) {
+      const recoveryConnection = scmContext
+        ? reviewConnection(config, repo, number, { adapter: scmContext.adapter, projectId: scmContext.projectId })
+        : undefined;
+      try { return await recoverLockedRun(config, repo, number, recoveryTarget, recoveryConnection); }
+      finally { await release(); }
+    }
+    try {
+      // Load durable approval work only after entry lifecycle has retired compatibility residue
+      // from historical /close tombstones. Otherwise an old claim could win over the fresh comment.
+      approvalRecovery = await readUnfinishedConflictApproval(path) ?? undefined;
+      genericApprovalRecovery = await readUnfinishedApprovalPlanClaim(path);
+    } catch (error) {
+      await release();
+      throw error;
+    }
+    if (!await hasHumanReplies(path) && !approvalRecovery && !genericApprovalRecovery && !await hasQueuedAutomationTriggersForPr(config.root, repo, number)) {
+      // Pure outbound retries belong to the independent scheduler. A direct
+      // worker invocation must not allocate a new Agent run for them.
+      try { return { status: 'mention_required' }; }
+      finally { await release(); }
+    }
+  } else {
+    priorClose = extractPriorClose(claim.priorState);
+    priorConflictProposal = claim.priorState?.conflict_proposal;
   }
-  if (closeResult) {
-    try { return closeResult; }
-    finally { await release(); }
-  }
-  if (recoveryTarget) {
-    const recoveryConnection = scmContext
-      ? reviewConnection(config, repo, number, { adapter: scmContext.adapter, projectId: scmContext.projectId })
-      : undefined;
-    try { return await recoverLockedRun(config, repo, number, recoveryTarget, recoveryConnection); }
-    finally { await release(); }
-  }
-  try {
-    // Load durable approval work only after entry lifecycle has retired compatibility residue
-    // from historical /close tombstones. Otherwise an old claim could win over the fresh comment.
-    approvalRecovery = await readUnfinishedConflictApproval(path) ?? undefined;
-    genericApprovalRecovery = await readUnfinishedApprovalPlanClaim(path);
-  } catch (error) {
-    await release();
-    throw error;
-  }
-  if (!await hasHumanReplies(path) && !approvalRecovery && !genericApprovalRecovery && !await hasQueuedAutomationTriggersForPr(config.root, repo, number)) {
-    // Pure outbound retries belong to the independent scheduler. A direct
-    // worker invocation must not allocate a new Agent run for them.
-    try { return { status: 'mention_required' }; }
-    finally { await release(); }
-  }
-  const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
-  const trace = new Trace(join(patchpawPaths(config.root).runs, runId));
-  if (config.privateKey) trace.secret(config.privateKey);
-  const priorState = await readState(path);
-  const priorHandledCommentIds = priorState?.handled_comment_ids ?? [];
+
+  const trace = createTrace();
+  const priorState = lockMode === 'shared' ? claim.priorState : await readState(path);
+  const priorHandledCommentIds = lockMode === 'shared' ? baselineHandledIds : (priorState?.handled_comment_ids ?? []);
   const priorLastPatchpawCommit = priorState?.last_patchpaw_commit ?? null;
   const state: RunState = createRunState({ repo, pr_number: number, run_id: runId, current_head_sha: '', repair_attempts: 0,
     last_patchpaw_commit: null, active: true, pid: process.pid,
+    handled_comment_ids: lockMode === 'shared'
+      ? [...new Set([...baselineHandledIds, ...(claim.claimedComment ? [claim.claimedComment.comment_id] : [])])]
+      : priorState?.handled_comment_ids,
     // Carry the retired-comment high-water and close communication facts across generations.
     // `closed_at` belongs only to the tombstone for the generation that /close retired.
     ...(priorClose ?? {}), ...(priorConflictProposal ? { conflict_proposal: priorConflictProposal } : {}) }, 'inspect');
@@ -232,8 +309,74 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     return enqueueAndDeliverComment({ root: config.root, repo, prNumber: number, purpose, semanticKey, body, mentions,
       botLogin, source: { project_id: projectId, ...source } }, { adapter: scm, botLogin });
   };
-  const phase = async (raw: string) => { const value = assertRunPhase(raw); applyRunPhase(state, value);
-    await writeState(path, state); trace.emit('phase', { phase: value }); console.log(JSON.stringify({ run_id: runId, phase: value })); };
+  const phase = async (raw: string) => {
+    const value = assertRunPhase(raw);
+    applyRunPhase(state, value);
+    await writePerRunState(runsRoot, {
+      repo,
+      pr_number: number,
+      run_id: runId,
+      mode: lockMode === 'shared' ? 'read' : 'write',
+      task: activeTask,
+      current_head_sha: state.current_head_sha,
+      phase: value,
+      waiting_for_ci: state.waiting_for_ci,
+      active: state.active,
+      pid: process.pid,
+      execution_id: executionId,
+      updated_at: new Date().toISOString(),
+    });
+    await updatePrState(path, current => {
+      const mergedHandled = [...new Set([...(current?.handled_comment_ids ?? []), ...(state.handled_comment_ids ?? [])])];
+      const base: RunState = current ? (() => {
+        const { closed_at: _closedAt, ...restCurrent } = current;
+        return {
+          ...restCurrent,
+          handled_comment_ids: mergedHandled,
+          current_head_sha: state.current_head_sha || current.current_head_sha,
+          repair_attempts: Math.max(current.repair_attempts ?? 0, state.repair_attempts ?? 0),
+          ...(state.last_patchpaw_commit ? { last_patchpaw_commit: state.last_patchpaw_commit, last_patchpaw_task: state.last_patchpaw_task } : {}),
+          ...(state.conflict_proposal ? { conflict_proposal: state.conflict_proposal } : {}),
+          ...(state.approval_plan ? { approval_plan: state.approval_plan } : {}),
+          ...(state.pending_close_refusal !== undefined ? { pending_close_refusal: state.pending_close_refusal } : {}),
+          ...(state.closed_through_comment_id !== undefined ? { closed_through_comment_id: Math.max(current.closed_through_comment_id ?? 0, state.closed_through_comment_id) } : {}),
+        };
+      })() : { ...state };
+      const existingLeases = liveActiveRuns(base);
+      const lease: ActiveRunLease = {
+        run_id: runId,
+        pid: process.pid,
+        mode: lockMode === 'shared' ? 'read' : 'write',
+        task: activeTask,
+        phase: value,
+        started_at: existingLeases.find(item => item.run_id === runId)?.started_at ?? new Date(trace.started).toISOString(),
+        ...(claim.claimedComment ? { comment_id: claim.claimedComment.comment_id } : {}),
+        ...(automationTrigger ? { trigger_id: automationTrigger.trigger_id } : {}),
+        execution_id: executionId,
+        waiting_for_ci: state.waiting_for_ci,
+      };
+      if (state.active) {
+        leaseRegistered = true;
+        base.active_runs = [...existingLeases.filter(item => item.run_id !== runId), lease];
+      } else {
+        leaseRegistered = false;
+        base.active_runs = existingLeases.filter(item => item.run_id !== runId);
+        if (base.active_runs.length === 0 && base.active_stop) {
+          base.handled_comment_ids = [...new Set([...(base.handled_comment_ids ?? []), base.active_stop.comment_id])];
+          base.active_stop = undefined;
+        }
+      }
+      projectTopLevelActiveFields(base, {
+        runId,
+        phase: value,
+        pid: process.pid,
+        waitingForCi: state.waiting_for_ci,
+      });
+      return { next: base, result: undefined };
+    });
+    trace.emit('phase', { phase: value });
+    console.log(JSON.stringify({ run_id: runId, phase: value }));
+  };
   const finish = (status: string, extra: { reason?: string; message?: string; [key: string]: unknown } = {}, persistedPhase = status) => finishRun({
     root: config.root, repo, prNumber: number, projectId, runId, executionId, statePath: path, state, trace, scm, resolveConnection: entryConnection, botLogin, activeTask, approvedConflictRepair,
     activeWorkspace, changeRequest, confirmedRemoteHead, stop, workspaceNotice, recipients,
@@ -247,11 +390,17 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     // A claimed Approval is an ordered PR-local job. Do not consume a later human comment while
     // recovering it; the later comment remains in the inbox for the next generation.
     const recoveryEntry = approvalRecovery || genericApprovalRecovery;
-    const replies = recoveryEntry
-      ? { handledIds: (await readState(path))?.handled_comment_ids ?? [], context: undefined }
-      : await humanFeedback(path, patchpawPaths(config.root).runs, true);
+    const replies = lockMode === 'shared'
+      ? (claim.claimedComment
+        ? await humanFeedbackForClaimedComment(path, runsRoot, claim.claimedComment, priorState, baselineHandledIds)
+        : { handledIds: baselineHandledIds, context: undefined })
+      : recoveryEntry
+        ? { handledIds: (await readState(path))?.handled_comment_ids ?? [], context: undefined }
+        : await humanFeedback(path, runsRoot, true);
     feedback = replies.context; state.handled_comment_ids = replies.handledIds;
-    if (!feedback && !recoveryEntry) {
+    if (lockMode === 'shared') {
+      automationTrigger = claim.claimedTrigger;
+    } else if (!feedback && !recoveryEntry) {
       automationTrigger = await claimNextAutomationTrigger(config.root, repo, number);
     }
     if (!feedback && !recoveryEntry && !automationTrigger) return { status: 'mention_required' };
@@ -281,15 +430,16 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     // A failed notice waits in the tiny state outbox (pending_close_refusal) and the next
     // PatchPaw entry retries it deterministically.
     const refuseClose = (comment: HumanReply) => refuseCloseOnActiveTask({
-    root: config.root, repo, prNumber: number, runId, statePath: path, state, trace, projectId, botLogin, connection: async () => {
-      if (scm) return { adapter: scm, botLogin };
-      if (!github) throw new Error('GitHub connection is unavailable');
-      const [owner, name] = repo.split('/');
-      const { data: installation } = await github.app.rest.apps.getRepoInstallation({ owner, repo: name });
-      return { client: github.installation(installation.id), botLogin };
-    }, comment,
+      root: config.root, repo, prNumber: number, runId, statePath: path, state, trace, projectId, botLogin, connection: async () => {
+        if (scm) return { adapter: scm, botLogin };
+        const gh = resolveGithub();
+        if (!gh) throw new Error('GitHub connection is unavailable');
+        const [owner, name] = repo.split('/');
+        const { data: installation } = await gh.app.rest.apps.getRepoInstallation({ owner, repo: name });
+        return { client: gh.installation(installation.id), botLogin };
+      }, comment,
     });
-    stop = watchStop(path, botLogin, () => state.handled_comment_ids ?? [], refuseClose);
+    stop = watchStop(path, botLogin, () => state.handled_comment_ids ?? [], refuseClose, { baselineHandledIds });
     if (feedback) trace.save('human-feedback.json', feedback);
     if (automationTrigger) {
       trace.save('automation-trigger.json', automationTrigger);
@@ -307,7 +457,8 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     // Approval needs to explain a closed change request without turning the inspection failure
     // into a generic harness error. GitHub keeps its capture artifact; GitLab enters with the
     // already-resolved normalized snapshot and adapter.
-    const pr = github ? await capturePullRequest(github, repo, number, config.snapshotRoot, { allowClosed: true }) : undefined;
+    const gh = resolveGithub();
+    const pr = gh ? await capturePullRequest(gh, repo, number, config.snapshotRoot, { allowClosed: true }) : undefined;
     if (pr) {
       inspected = pr;
       snapshotPath = pr.snapshotPath;
@@ -443,7 +594,8 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         await markCurrentConflictProposalStale(path, retained.workspace.path, staleReason);
         await savePaused(path, { ...retained, status: 'stale', reason: staleReason });
         state.conflict_proposal = { ...proposalPointerForState(currentConflictProposal.proposal, retained.workspace.path), status: 'stale' };
-        await writeState(path, applyRunPhase({ ...state, active: false }, 'stale'));
+        state.active = false;
+        await phase('stale');
         try { await disposeWorkspacePath(config.root, repo, retained.workspace.path, trace); }
         catch (error) { trace.emit('stale_workspace_dispose_failed', { workspace: retained.workspace.path, reason: staleReason, message: (error as Error).message }); }
         return await finish('stale', { reason: `当前 Git 事实已变化（${staleReason}），旧 Conflict Proposal 已标记 stale；不会基于旧工作区继续讨论或发布修订。请重新发送 /conflict。` });
@@ -476,7 +628,12 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     const taskOptions = { task, prompt: '', ws, trace, runId, currentBase, execution: preparedRuntimeExecution, permissionPhase,
       approvalMessage: genericApprovalWrite ? '用户批准了你的计划' : undefined,
       preventGitPush: snapshot.command?.permission !== 'read_only',
-      prMemory: { root: patchpawPaths(config.root).memory, repo, number },
+      prMemory: {
+        root: patchpawPaths(config.root).memory,
+        repo,
+        number,
+        isolation: lockMode === 'shared' ? 'isolated_snapshot' as const : 'shared_direct' as const,
+      },
       repairStartHead: resumed ? (resumed.remote_head ?? ws.initialHead) : undefined,
       stopSignal: stop.signal, stopRequest: stop.request,
       onCloseout: () => phase('repair_closeout') };
@@ -585,7 +742,13 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         guardCycle: async (phaseLabel: string) => { await phase(phaseLabel); await assertCurrent(); await requireStop().guard(); },
         beginTask, seed, finish, deliver, hasWorkspaceChanges, publish,
         headSha: () => state.current_head_sha,
-        saveRepairAttempts: async () => { state.repair_attempts++; await writeState(path, state); },
+        saveRepairAttempts: async () => {
+          state.repair_attempts++;
+          await updatePrState(path, current => ({
+            next: current ? { ...current, repair_attempts: Math.max(current.repair_attempts ?? 0, state.repair_attempts) } : state,
+            result: undefined,
+          }));
+        },
         publishApprovalPlan,
       });
       if (execution.handled) return execution.result;
@@ -646,7 +809,7 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         trace.emit('conflict_approval_interrupted', { approval_id: approvalRecord.approval_id, reason: 'human_stop' });
       }
       await settleGenericApprovalClaim('interrupted');
-      if (activeWorkspace && changeRequest && ['conflict', 'ci', 'repair', 'review'].includes(activeTask)) {
+      if (lockMode === 'exclusive' && activeWorkspace && changeRequest && ['conflict', 'ci', 'repair', 'review'].includes(activeTask)) {
         await retainWorkspace(path, trace, { run_id: runId, execution_id: executionId, task: activeTask as 'conflict' | 'ci' | 'repair' | 'review',
           base_sha: changeRequest.diffBaseSha ?? changeRequest.target.sha, base_ref: changeRequest.target.ref, workspace: activeWorkspace, pause_reason: 'human_stop',
           remote_head: confirmedRemoteHead, pause_phase: state.phase });
@@ -674,6 +837,51 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
       error: providerError(error), message: failure.message, failure });
   } finally {
     try { await stop?.close(); }
-    finally { try { await disposeTerminalWorkspace(); } finally { try { if (ownsControlPlane) controlPlane?.close(); } finally { await release(); } } }
+    finally {
+      try {
+        if (leaseRegistered || state.active) {
+          state.active = false;
+          await writePerRunState(runsRoot, {
+            repo,
+            pr_number: number,
+            run_id: runId,
+            mode: lockMode === 'shared' ? 'read' : 'write',
+            task: activeTask,
+            current_head_sha: state.current_head_sha,
+            phase: state.phase,
+            waiting_for_ci: state.waiting_for_ci,
+            active: false,
+            pid: process.pid,
+            execution_id: executionId,
+            updated_at: new Date().toISOString(),
+          }).catch(() => {});
+          await updatePrState(path, current => {
+            if (!current) return { next: null, result: undefined };
+            const remaining = liveActiveRuns(current).filter(item => item.run_id !== runId);
+            const next: RunState = {
+              ...current,
+              active_runs: remaining,
+            };
+            if (remaining.length === 0 && next.active_stop) {
+              next.handled_comment_ids = [...new Set([...(next.handled_comment_ids ?? []), next.active_stop.comment_id])];
+              next.active_stop = undefined;
+            }
+            projectTopLevelActiveFields(next, {
+              runId,
+              phase: state.phase,
+              pid: process.pid,
+              waitingForCi: state.waiting_for_ci,
+            });
+            return { next, result: undefined };
+          }).catch(() => {});
+        }
+      } finally {
+        try { await disposeTerminalWorkspace(); }
+        finally {
+          try { if (ownsControlPlane) controlPlane?.close(); }
+          finally { await release(); }
+        }
+      }
+    }
   }
 }

@@ -5,7 +5,8 @@ import type { Octokit } from '@octokit/rest';
 import { reviewPayloadSchema } from '../tasks/review/result.ts';
 import { ReviewStale } from '../scm/errors.ts';
 import { Trace } from '../harness/trace.ts';
-import { writeState, type RunState } from './state.ts';
+import { liveActiveRuns, projectTopLevelActiveFields, updatePrState, writePerRunState, type RunState } from './state.ts';
+import { patchpawPaths } from '../config/paths.ts';
 import { deliverImmediately, enqueueReviewDelivery, OutboundPending } from './outbound.ts';
 import { assertRunPhase, type RunPhase } from './phases.ts';
 import type { ScmAdapter } from '../scm/types.ts';
@@ -49,7 +50,61 @@ export interface ReviewLifecycle {
 }
 async function checkpoint(ctx: ReviewLifecycle, phase: RunPhase) {
   ctx.state.phase = phase; ctx.state.waiting_for_ci = phase === 'ci';
-  await writeState(ctx.path, ctx.state);
+  const runsRoot = patchpawPaths(ctx.runtimeHome).runs;
+  await writePerRunState(runsRoot, {
+    repo: ctx.state.repo,
+    pr_number: ctx.state.pr_number,
+    run_id: ctx.state.run_id,
+    mode: ctx.state.active_runs?.find(run => run.run_id === ctx.state.run_id)?.mode ?? 'write',
+    task: 'review',
+    current_head_sha: ctx.state.current_head_sha,
+    phase,
+    waiting_for_ci: ctx.state.waiting_for_ci,
+    active: ctx.state.active,
+    pid: ctx.state.pid,
+    execution_id: ctx.state.execution_id,
+    updated_at: new Date().toISOString(),
+  });
+  await updatePrState(ctx.path, current => {
+    if (!current) return { next: ctx.state, result: undefined };
+    const handled = [...new Set([...(current.handled_comment_ids ?? []), ...(ctx.state.handled_comment_ids ?? [])])];
+    const hasLeases = Array.isArray(current.active_runs) && current.active_runs.length > 0;
+    if (!hasLeases) {
+      return {
+        next: {
+          ...current,
+          ...ctx.state,
+          handled_comment_ids: handled,
+          active_runs: current.active_runs,
+          active_stop: current.active_stop,
+        },
+        result: undefined,
+      };
+    }
+    let leases = current.active_runs!.map(run => run.run_id === ctx.state.run_id
+      ? { ...run, phase, waiting_for_ci: ctx.state.waiting_for_ci }
+      : run);
+    if (!ctx.state.active) {
+      leases = leases.filter(run => run.run_id !== ctx.state.run_id);
+    }
+    const next: RunState = {
+      ...current,
+      handled_comment_ids: handled,
+      current_head_sha: ctx.state.current_head_sha || current.current_head_sha,
+      active_runs: leases,
+    };
+    if (!ctx.state.active && liveActiveRuns(next).length === 0 && next.active_stop) {
+      next.handled_comment_ids = [...new Set([...(next.handled_comment_ids ?? []), next.active_stop.comment_id])];
+      next.active_stop = undefined;
+    }
+    projectTopLevelActiveFields(next, {
+      runId: ctx.state.run_id,
+      phase,
+      pid: ctx.state.pid,
+      waitingForCi: ctx.state.waiting_for_ci,
+    });
+    return { next, result: undefined };
+  });
   ctx.trace.emit('phase', { phase, recovered: ctx.recovered });
 }
 

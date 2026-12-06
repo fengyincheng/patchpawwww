@@ -1,4 +1,4 @@
-import { workerStatus, type RunState } from '../runner/state.ts';
+import { runWorkerStatus, type RunState } from '../runner/state.ts';
 import type { ObservableEvent } from './types.ts';
 import type { PublicationView } from './publication.ts';
 import type { CommandFacts } from './run-reader.ts';
@@ -84,7 +84,7 @@ export function summarizeRun(input: RunSummaryInput): RunSummary {
     prNumber: typeof input.manifest?.pr_number === 'number' ? input.manifest.pr_number : state?.pr_number,
     task: manifestTask(input.manifest), permission: input.command?.permission, commandExecutionType: input.command?.executionType,
     phase: state?.phase, status: typeof result?.status === 'string' ? result.status : state?.active ? 'active' : state?.phase ?? 'unknown',
-    worker: state ? workerStatus(state) : result ? 'idle' : 'unknown', currentActivity: 'idle',
+    worker: state ? runWorkerStatus(state, input.runId) : result ? 'idle' : 'unknown', currentActivity: 'idle',
     startedAt: typeof input.manifest?.started_at === 'string' ? input.manifest.started_at : undefined,
     requests: 0, attempts: 0, retries: 0, tools: 0, toolErrors: 0, errors: 0, validations: 0, ciPolls: 0, commits: 0, pushes: 0, remoteConfirmations: 0, publications: 0,
     head: typeof result?.final_head_sha === 'string' && result.final_head_sha ? result.final_head_sha : state?.current_head_sha || undefined,

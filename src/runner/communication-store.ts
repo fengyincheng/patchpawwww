@@ -888,6 +888,16 @@ export class CommunicationStore {
     return result.rows.length > 0;
   }
 
+  async listQueuedAutomationTriggersForPr(repo: string, prNumber: number, limit = 50) {
+    const result = await this.execute(
+      `SELECT * FROM automation_trigger
+       WHERE repo = :repo AND pr_number = :pr_number AND status = 'queued'
+       ORDER BY id ASC LIMIT :limit`,
+      { repo, pr_number: prNumber, limit },
+    );
+    return result.rows.map(toAutomationTrigger);
+  }
+
   async listQueuedAutomationTriggerHeads(limit = 25) {
     const result = await this.execute(
       `WITH heads AS (
@@ -900,6 +910,16 @@ export class CommunicationStore {
     return result.rows.map(toAutomationTrigger);
   }
 
+  async claimAutomationTriggerById(triggerId: string, now = isoNow()) {
+    const updated = await this.execute(
+      `UPDATE automation_trigger SET status = 'running', updated_at = :now
+       WHERE trigger_id = :trigger_id AND status = 'queued'`,
+      { trigger_id: triggerId, now },
+    );
+    if (!updated.rowsAffected) return undefined;
+    return this.getAutomationTrigger(triggerId);
+  }
+
   async claimNextQueuedAutomationTrigger(repo: string, prNumber: number, now = isoNow()) {
     const next = await this.execute(
       `SELECT trigger_id FROM automation_trigger
@@ -909,10 +929,14 @@ export class CommunicationStore {
     );
     if (!next.rows[0]) return undefined;
     const triggerId = textValue(next.rows[0], 'trigger_id');
+    return this.claimAutomationTriggerById(triggerId, now);
+  }
+
+  async markAutomationTriggerInterruptedIfRunning(triggerId: string, error: SafeCommunicationError, now = isoNow()) {
     const updated = await this.execute(
-      `UPDATE automation_trigger SET status = 'running', updated_at = :now
-       WHERE trigger_id = :trigger_id AND status = 'queued'`,
-      { trigger_id: triggerId, now },
+      `UPDATE automation_trigger SET status = 'failed', last_error_json = :error_json, updated_at = :now
+       WHERE trigger_id = :trigger_id AND status = 'running'`,
+      { trigger_id: triggerId, error_json: JSON.stringify(error), now },
     );
     if (!updated.rowsAffected) return undefined;
     return this.getAutomationTrigger(triggerId);

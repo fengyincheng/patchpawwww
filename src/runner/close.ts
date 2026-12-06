@@ -1,6 +1,7 @@
 import { readFile, readdir, rm, writeFile, rename } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { readState, writeState, workerStatus, type RunState } from './state.ts';
+import { liveActiveRuns, readState, updatePrState, workerStatus, writeState, type RunState } from './state.ts';
+import { inspectPrLock } from './pr-lock.ts';
 import { readPaused } from './resume.ts';
 import { readHumanReplies } from './human-feedback.ts';
 import { disposeWorkspacePath, isDisposableViewspace, runWorkspacePath } from '../workspace/repo-store.ts';
@@ -212,8 +213,14 @@ export async function preparePendingCloseStart(config: { root: string; snapshotR
 export async function runClose(config: { root: string; snapshotRoot: string; legacyHome?: string }, repo: string, number: number, path: string,
   input: { comment_id: number; connection: OutboundConnection; mentions: string[]; bot_login?: string; projectId?: string }) {
   const state = await readState(path);
-  // Defensive: routing already refuses active workers; never delete underneath a live task.
-  if (workerStatus(state) === 'running' && state?.pid !== process.pid) return { status: 'close_refused_active_worker' };
+  const lock = await inspectPrLock(path);
+  const activeShared = lock.sharedOwners.length > 0;
+  const otherExclusive = lock.exclusiveOwners.some(owner => owner.pid !== process.pid);
+  const liveRuns = liveActiveRuns(state);
+  // Defensive: routing already refuses active workers; never delete underneath any live read or write task.
+  if (activeShared || otherExclusive || liveRuns.length > 0 || (workerStatus(state) === 'running' && state?.pid !== process.pid)) {
+    return { status: 'close_refused_active_worker' };
+  }
 
   const prepared = await prepareCloseStart(config, repo, number, path, { ...input, connection: input.connection, projectId: input.projectId });
   const { journal, runIds, closedThrough, memoryFile, snapshots } = prepared;
@@ -268,7 +275,7 @@ export async function runClose(config: { root: string; snapshotRoot: string; leg
     ['tombstone', async () => {
       const tombstone: RunState = { repo, pr_number: number, run_id: '', current_head_sha: '',
         phase: 'closed', repair_attempts: 0, last_patchpaw_commit: null, waiting_for_ci: false,
-        active: false, pid: process.pid, handled_comment_ids: [],
+        active: false, pid: process.pid, handled_comment_ids: [], active_runs: [], active_stop: undefined,
         closed_at: new Date().toISOString(), closed_through_comment_id: closedThrough,
         close_start_notice_id: journal.start_notice_id ?? undefined, close_comment_id: journal.close_comment_id,
         close_mentions: input.mentions,
@@ -300,8 +307,13 @@ export async function runClose(config: { root: string; snapshotRoot: string; leg
       return { status: 'closed', completion_notice_status: 'pending', run_ids: journal.run_ids.length };
     }
     const publication = { id: result.item.receipt?.id!, html_url: result.item.receipt?.html_url! };
-    const tombstone = await readState(path);
-    await writeState(path, { ...tombstone!, completion_notice_status: 'published', completion_notice_id: publication.id });
+    await updatePrState(path, current => {
+      if (!current) return { next: null, result: undefined };
+      return {
+        next: { ...current, completion_notice_status: 'published', completion_notice_id: publication.id },
+        result: undefined,
+      };
+    });
     journal.status = 'completed'; journal.last_step = 'completed'; await saveJournal(path, journal);
     return { status: 'closed', start_notice_id: journal.start_notice_id, completion_notice_id: publication.id, run_ids: journal.run_ids.length };
   } catch {
@@ -328,7 +340,10 @@ export async function retryPendingCloseCompletion(path: string, repo: string, nu
     const connection = typeof connectionOrFactory === 'function' ? await connectionOrFactory() : connectionOrFactory;
     const result = await deliverImmediately(root, stored, { ...connection, botLogin: botLogin ?? connection.botLogin });
     if (result.item.status !== 'delivered') return false;
-    await writeState(path, { ...state, completion_notice_status: 'published', completion_notice_id: result.item.receipt?.id });
+    await updatePrState(path, current => {
+      if (!current || current.completion_notice_status !== 'pending') return { next: null, result: undefined };
+      return { next: { ...current, completion_notice_status: 'published', completion_notice_id: result.item.receipt?.id }, result: undefined };
+    });
     return true;
   } catch { return false; }
 }

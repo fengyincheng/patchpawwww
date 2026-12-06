@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { createGitHub } from '../github/client.ts';
 import { Trace } from '../harness/trace.ts';
-import { claimRun, readState, statePath, workerStatus, writeState, type RunState } from './state.ts';
+import { claimRun, liveActiveRuns, readState, statePath, updatePrState, workerStatus, writePerRunState, writeState, type RunState } from './state.ts';
 import { completeReview, readArtifact, reviewCheckpoint, type ReviewLifecycle } from './review-lifecycle.ts';
 import { publishSavedCloseoutWithConnection } from './closeout-publication.ts';
 import { patchpawPaths } from '../config/paths.ts';
@@ -58,20 +58,33 @@ export async function recoverLockedRun(config: Config, repo: string, number: num
   const previous = await readState(path);
   if (previous && previous.run_id !== runId) throw new Error('A newer run owns this PR state; refusing to overwrite it');
   const status = workerStatus(previous);
-  if (status === 'running' && previous?.pid !== process.pid) return { status: 'already_running' };
+  if ((status === 'running' && previous?.pid !== process.pid) || liveActiveRuns(previous).some(run => run.run_id !== runId)) {
+    return { status: 'already_running' };
+  }
   const point = await reviewCheckpoint(trace.dir);
   const state: RunState = previous ?? createRunState({ repo, pr_number: number, run_id: runId, current_head_sha: '',
     active: false, pid: process.pid, repair_attempts: 0, last_patchpaw_commit: null }, point);
   trace.emit('recovery_started', { worker_status: status, previous_pid: state.pid, checkpoint: point, model_requests: 0 });
+  const runsRoot = patchpawPaths(config.root).runs;
   if (point === 'review_running') {
     state.active = false; applyRunPhase(state, 'review_interrupted');
     await writeState(path, state);
+    await writePerRunState(runsRoot, {
+      repo, pr_number: number, run_id: runId, mode: 'write', task: 'review',
+      current_head_sha: state.current_head_sha, phase: 'review_interrupted', waiting_for_ci: false,
+      active: false, pid: process.pid, execution_id: state.execution_id, updated_at: new Date().toISOString(),
+    });
     const result = { status: 'review_output_missing', run_id: runId, model_requests: 0 };
     trace.save('recovery.json', result);
     return result; // Explicit recovery never reruns an unfinished model task.
   }
   state.pid = process.pid; state.active = true; applyRunPhase(state, point);
   await writeState(path, state);
+  await writePerRunState(runsRoot, {
+    repo, pr_number: number, run_id: runId, mode: 'write', task: 'review',
+    current_head_sha: state.current_head_sha, phase: point, waiting_for_ci: false,
+    active: true, pid: process.pid, execution_id: state.execution_id, updated_at: new Date().toISOString(),
+  });
   try {
     const result = await completeReview({ trace, state, path, runtimeHome: config.root, recovered: true, connection: async () => {
       const current = await connection();
@@ -82,7 +95,15 @@ export async function recoverLockedRun(config: Config, repo: string, number: num
   } finally {
     // Ordinary exceptions must not leave this executor as active either.
     state.active = false;
-    await writeState(path, state);
+    await updatePrState(path, current => ({
+      next: current ? { ...current, active: liveActiveRuns(current).length > 0 } : state,
+      result: undefined,
+    }));
+    await writePerRunState(runsRoot, {
+      repo, pr_number: number, run_id: runId, mode: 'write', task: 'review',
+      current_head_sha: state.current_head_sha, phase: state.phase, waiting_for_ci: state.waiting_for_ci,
+      active: false, pid: process.pid, execution_id: state.execution_id, updated_at: new Date().toISOString(),
+    });
   }
 }
 

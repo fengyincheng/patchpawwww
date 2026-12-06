@@ -14,6 +14,15 @@ export function loadProjectEnvIfPresent(envFilePath = resolve(projectRoot, '.env
   if (existsSync(envFilePath)) loadEnvFile(envFilePath);
 }
 
+export const DEFAULT_MAX_CONCURRENT_READS_PER_PR = 4;
+
+export function maxConcurrentReadsPerPr(raw = process.env.PATCHPAW_MAX_CONCURRENT_READS_PER_PR): number {
+  if (!raw || !raw.trim()) return DEFAULT_MAX_CONCURRENT_READS_PER_PR;
+  const parsed = Number(raw.trim());
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 16) return DEFAULT_MAX_CONCURRENT_READS_PER_PR;
+  return parsed;
+}
+
 const optionalEnvString = <T extends z.ZodTypeAny>(schema: T) => z.preprocess(value => typeof value === 'string' && !value.trim() ? undefined : value, schema.optional());
 const optionalEnvNumber = z.preprocess(value => typeof value === 'string' && !value.trim() ? undefined : value, z.coerce.number().int().positive().optional());
 
@@ -34,6 +43,7 @@ export function loadConfig() {
     PATCHPAW_HOME: z.string().trim().optional(),
     PATCHPAW_LEGACY_HOME: z.string().trim().optional(),
     PATCHPAW_GITLAB_CONNECTIONS: z.string().trim().optional(),
+    PATCHPAW_MAX_CONCURRENT_READS_PER_PR: optionalEnvNumber,
   }).safeParse(process.env);
   if (!env.success) {
     throw new Error(`Invalid configuration fields: ${env.error.issues.map(i => i.path.join('.')).join(', ')}`);
@@ -82,5 +92,6 @@ export function loadConfig() {
     paths,
     snapshotRoot: paths.snapshots,
     gitlabConnections,
+    maxConcurrentReadsPerPr: maxConcurrentReadsPerPr(value.PATCHPAW_MAX_CONCURRENT_READS_PER_PR === undefined ? undefined : String(value.PATCHPAW_MAX_CONCURRENT_READS_PER_PR)),
   };
 }

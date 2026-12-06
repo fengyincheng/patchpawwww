@@ -51,3 +51,34 @@ export async function humanFeedback(path: string, runsRoot: string, oneComment =
       new_comment_ids: fresh.map(c => c.comment_id),
       instruction: 'Respond to the new_comment_ids in context. A human mention is not automatically a request to repair code. This PR has a persistent conversation thread. Only Harness decides whether a paused Conflict workspace is safe to resume; use the supplied workspace and current Git facts.' } : undefined };
 }
+
+export async function humanFeedbackForClaimedComment(
+  path: string,
+  runsRoot: string,
+  claimedComment: HumanReply,
+  priorState: Awaited<ReturnType<typeof readState>>,
+  baselineHandledIds: number[],
+) {
+  const retired = priorState?.closed_through_comment_id ?? 0;
+  const baseline = new Set(baselineHandledIds);
+  const comments = await readHumanReplies(path);
+  const visible = comments.filter(
+    c => c.comment_id > retired && (baseline.has(c.comment_id) || c.comment_id === claimedComment.comment_id),
+  );
+  const closed = priorState?.phase === 'closed';
+  let previousResult: { status: string; reason?: string; message?: string } | undefined;
+  if (priorState && !closed && priorState.run_id) {
+    try { previousResult = JSON.parse(await readFile(join(runsRoot, priorState.run_id, 'result.json'), 'utf8')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  return {
+    handledIds: [...new Set([...baselineHandledIds, claimedComment.comment_id])],
+    context: {
+      previous_run_id: closed ? undefined : priorState?.run_id,
+      previous_result: previousResult,
+      comments: visible,
+      new_comment_ids: [claimedComment.comment_id],
+      instruction: 'Respond to the new_comment_ids in context. A human mention is not automatically a request to repair code. This PR has a persistent conversation thread. Only Harness decides whether a paused Conflict workspace is safe to resume; use the supplied workspace and current Git facts.',
+    },
+  };
+}

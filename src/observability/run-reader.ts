@@ -4,7 +4,7 @@ import type { ResolvedRun } from './run-resolver.ts';
 import { normalizeObservableEvent } from './normalize.ts';
 import { TraceReader } from './trace-reader.ts';
 import type { ObservableEvent, TraceMalformedLine } from './types.ts';
-import { readState, type RunState } from '../runner/state.ts';
+import { readPerRunState, readState, statePath, type RunState } from '../runner/state.ts';
 import { patchpawPaths } from '../config/paths.ts';
 
 export interface NormalizedTrace {
@@ -103,11 +103,44 @@ async function stateFiles(root: string): Promise<string[]> {
 }
 
 export async function readStateForRun(runtimeHome: string, runId: string): Promise<RunState | null> {
-  const files = await stateFiles(patchpawPaths(runtimeHome).state);
+  const paths = patchpawPaths(runtimeHome);
+  const perRun = await readPerRunState(paths.runs, runId).catch(() => null);
+  if (perRun) {
+    const prState = await readState(statePath(paths.state, perRun.repo, perRun.pr_number)).catch(() => null);
+    const lease = prState?.active_runs?.find(run => run.run_id === runId);
+    const active = lease ? true : perRun.active;
+    return {
+      ...(prState ?? {}),
+      repo: perRun.repo,
+      pr_number: perRun.pr_number,
+      run_id: runId,
+      current_head_sha: perRun.current_head_sha || prState?.current_head_sha || '',
+      phase: lease?.phase ?? perRun.phase,
+      repair_attempts: prState?.repair_attempts ?? 0,
+      last_patchpaw_commit: prState?.last_patchpaw_commit ?? null,
+      waiting_for_ci: lease?.waiting_for_ci ?? perRun.waiting_for_ci,
+      active,
+      pid: lease?.pid ?? perRun.pid,
+      execution_id: lease?.execution_id ?? perRun.execution_id,
+    };
+  }
+  const files = await stateFiles(paths.state);
   for (const path of files) {
     try {
       const state = await readState(path);
       if (state?.run_id === runId) return state;
+      const lease = state?.active_runs?.find(run => run.run_id === runId);
+      if (state && lease) {
+        return {
+          ...state,
+          run_id: runId,
+          phase: lease.phase,
+          waiting_for_ci: Boolean(lease.waiting_for_ci),
+          active: true,
+          pid: lease.pid,
+          execution_id: lease.execution_id,
+        };
+      }
     } catch { /* A corrupt state file must not prevent observing another local run. */ }
   }
   return null;

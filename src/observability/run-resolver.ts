@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { configuredRuntimeHome, patchpawPaths } from '../config/paths.ts';
-import { readState, statePath, workerStatus, type RunState } from '../runner/state.ts';
+import { readState, runWorkerStatus, statePath, workerStatus, type RunState } from '../runner/state.ts';
 import { readStateForRun } from './run-reader.ts';
 
 export type RunManifest = Record<string, unknown>;
@@ -88,7 +88,7 @@ async function loadResolvedRun(runtimeHome: string, runId: string, state: RunSta
   }
   const result = await readObject(join(dir, 'result.json'), true);
   return { runId, runtimeHome, dir, tracePath: join(dir, 'trace.jsonl'), resultPath: join(dir, 'result.json'), manifestPath,
-    manifest, result, state, worker: state ? workerStatus(state) : result ? 'idle' : 'unknown', source };
+    manifest, result, state, worker: state ? runWorkerStatus(state, runId) : result ? 'idle' : 'unknown', source };
 }
 
 function targetValid(repo: string, changeNumber: number) {

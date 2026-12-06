@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { resumePendingClose } from './close.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import type { FinalizationContext } from './communication-finalization.ts';
-import { readState, statePath, writeState } from './state.ts';
+import { readState, statePath, updatePrState } from './state.ts';
 
 type JsonObject = Record<string, unknown>;
 
@@ -27,10 +27,11 @@ export async function finalizeCloseRefusal(context: FinalizationContext) {
   const item = stored.item;
   if (item.source.comment_id !== undefined) {
     const path = statePath(patchpawPaths(config.root).state, item.repo, item.pr_number);
-    const state = await readState(path);
-    if (state?.pending_close_refusal?.comment_id === Number(item.source.comment_id)) {
-      await writeState(path, { ...state, pending_close_refusal: undefined });
-    }
+    const commentId = Number(item.source.comment_id);
+    await updatePrState(path, current => {
+      if (current?.pending_close_refusal?.comment_id !== commentId) return { next: null, result: undefined };
+      return { next: { ...current, pending_close_refusal: undefined }, result: undefined };
+    });
   }
   return done();
 }
@@ -39,14 +40,19 @@ export async function finalizeCloseCompletion(context: FinalizationContext) {
   const { config, stored, done } = context;
   const item = stored.item;
   const path = statePath(patchpawPaths(config.root).state, item.repo, item.pr_number);
-  const state = await readState(path);
   const closeCommentId = Number(item.source.close_comment_id);
-  const ownsClose = state?.close_comment_id !== undefined
-    ? state.close_comment_id === closeCommentId
-    : state?.closed_through_comment_id === closeCommentId;
-  if (state?.completion_notice_status === 'pending' && ownsClose) {
-    await writeState(path, { ...state, completion_notice_status: 'published', completion_notice_id: item.receipt?.id });
-  }
+  await updatePrState(path, current => {
+    const ownsClose = current?.close_comment_id !== undefined
+      ? current.close_comment_id === closeCommentId
+      : current?.closed_through_comment_id === closeCommentId;
+    if (current?.completion_notice_status === 'pending' && ownsClose) {
+      return {
+        next: { ...current, completion_notice_status: 'published', completion_notice_id: item.receipt?.id },
+        result: undefined,
+      };
+    }
+    return { next: null, result: undefined };
+  });
   return done();
 }
 

@@ -6,7 +6,7 @@ import { prepareCloseStart, preparePendingCloseStart, retireApprovalPlanLifecycl
 import { deferDelivery, deliverImmediately, enqueueCommentDelivery, requeueOldestBlockedDelivery, type OutboundConnection } from './outbound.ts';
 import { needsReviewRecovery, readArtifact } from './review-lifecycle.ts';
 import { patchpawPaths } from '../config/paths.ts';
-import { readState, writeState, type RunState } from './state.ts';
+import { readState, updatePrState, type RunState } from './state.ts';
 import { reconcileConflictProposalPublication } from './conflict-proposals.ts';
 import { recipientLogins } from '../scm/recipients.ts';
 import { approvalPlanDirectory } from './approval-plans.ts';
@@ -94,8 +94,9 @@ export async function prepareEntryLifecycle(input: EntryLifecycleInput): Promise
             source: { project_id: input.projectId ?? repo, comment_id: refusal.comment_id } });
           const delivered = await deliverImmediately(config.root, stored, { ...await client(), botLogin: bot });
           if (delivered.item.status === 'delivered') {
-            const cleared = await readState(path);
-            if (cleared) await writeState(path, { ...cleared, pending_close_refusal: undefined });
+            await updatePrState(path, current => current
+              ? { next: { ...current, pending_close_refusal: undefined }, result: undefined }
+              : { next: null, result: undefined });
           }
         } catch { /* the refusal stays pending for the next entry */ }
       }

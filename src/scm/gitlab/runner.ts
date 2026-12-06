@@ -7,6 +7,7 @@ import { getScmConnection, SecretStore } from '../../control-plane/index.ts';
 import type { ControlPlaneDb } from '../../control-plane/db.ts';
 import { patchpawPaths } from '../../config/paths.ts';
 import { statePath, readState, writeState, workerStatus, claimRun, type RunState } from '../../runner/state.ts';
+import { inspectPrLock } from '../../runner/pr-lock.ts';
 import { Trace } from '../../harness/trace.ts';
 import { providerError } from '../../harness/retry.ts';
 import { classifyRunFailure, terminalStatusForFailure } from '../../runner/failures.ts';
@@ -141,7 +142,10 @@ async function persistGitLabBootstrapFailure(config: GitLabWorkerConfig, repo: s
  */
 export async function runGitLabMergeRequest(config: GitLabWorkerConfig, repo: string, number: number): Promise<GitLabWorkerResult> {
   const path = statePath(patchpawPaths(config.root).state, repo, number);
-  if (workerStatus(await readState(path)) === 'running') return { status: 'already_running' };
+  const lock = await inspectPrLock(path);
+  if (lock.exclusiveOwners.length > 0 || lock.exclusiveWaiters.length > 0) {
+    return { status: 'already_running' };
+  }
   let resolved: Awaited<ReturnType<typeof connectionFor>>;
   try {
     const candidate = await connectionFor(config, repo);

@@ -7,7 +7,7 @@ import { readArtifact } from './review-lifecycle.ts';
 import { readPaused, retainWorkspace } from './resume.ts';
 import { stopEvidence } from './stop-evidence.ts';
 import type { RunFailure } from './failures.ts';
-import { type RunState } from './state.ts';
+import { liveActiveRuns, updatePrState, type RunState } from './state.ts';
 import { Trace } from '../harness/trace.ts';
 import { watchStop } from './stop.ts';
 import type { OutboundConnection } from './outbound.ts';
@@ -71,7 +71,6 @@ export async function finishRun(input: RunFinalizerInput, status: string, extra:
       pause_reason: pauseStatus === 'stopped' ? 'human_stop' : pauseStatus === 'budget_exhausted' ? 'budget' : 'human_decision', status: pauseStatus });
   }
   const stopRequest = stop?.request();
-  if (stopRequest) state.handled_comment_ids = [...new Set([...(state.handled_comment_ids ?? []), stopRequest.comment_id])];
   const stopped = !['review_completed', 'conversation_completed', 'custom_completed', 'conflict_completed', 'ci_completed', 'repair_completed', 'publication_pending', 'awaiting_approval'].includes(status);
   let evidence = '';
   if (stopped) {
@@ -80,6 +79,25 @@ export async function finishRun(input: RunFinalizerInput, status: string, extra:
     trace.save('stop-evidence.json', { status, failed_phase: stoppedPhase, evidence });
   }
   state.active = false; await input.phase(persistedPhase);
+  if (stopRequest) {
+    // Only retire the /stop comment id once all concurrent active runs on this PR have drained,
+    // so sibling readers do not miss the stop signal before they finish.
+    await updatePrState(input.statePath, current => {
+      if (!current) return { next: null, result: undefined };
+      const remaining = liveActiveRuns(current).filter(run => run.run_id !== input.runId);
+      if (remaining.length > 0) return { next: null, result: undefined };
+      const retiredIds = [...new Set([
+        ...(current.handled_comment_ids ?? []),
+        stopRequest.comment_id,
+        ...(current.active_stop ? [current.active_stop.comment_id] : []),
+      ])];
+      state.handled_comment_ids = retiredIds;
+      return {
+        next: { ...current, handled_comment_ids: retiredIds, active_stop: undefined },
+        result: undefined,
+      };
+    });
+  }
   const result: Record<string, unknown> = { status, run_id: input.runId, execution_id: input.executionId, repo: input.repo, pr_number: input.prNumber, final_head_sha: state.current_head_sha,
     ...(status === 'budget_exhausted' ? { closeout: 'closeout.json' } : {}),
     ...(genericApprovalClaim ? { approval_plan: genericApprovalClaim } : {}),

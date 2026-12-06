@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { git } from '../workspace/git.ts';
 import type { WorkspaceState } from '../workspace/manager.ts';
 import type { Trace } from '../harness/trace.ts';
-import { readState, workerStatus } from './state.ts';
+import { readState, runWorkerStatus, workerStatus } from './state.ts';
 
 export interface PausedWorkspace {
   status: 'budget_exhausted' | 'needs_human' | 'stopped' | 'publication_pending' | 'awaiting_approval' | 'claimed' | 'stale' | 'completed';
@@ -56,7 +56,10 @@ export async function resumeWorkspace(path: string, current: { head: string; bas
     return null;
   };
   const owner = await readState(path);
-  if (workerStatus(owner) === 'running' && !(owner?.pid === process.pid && owner.run_id === current.ownerRunId)) {
+  const ownerRunning = current.ownerRunId
+    ? runWorkerStatus(owner, current.ownerRunId) === 'running' && !(owner?.pid === process.pid && owner.run_id === current.ownerRunId)
+    : workerStatus(owner) === 'running';
+  if (ownerRunning || (workerStatus(owner) === 'running' && !(owner?.pid === process.pid && owner.run_id === current.ownerRunId))) {
     trace.emit('resume_candidate_rejected', { reason: 'worker_running' });
     throw new Error('Cannot resume a workspace owned by a live worker');
   }

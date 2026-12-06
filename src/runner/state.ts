@@ -1,10 +1,44 @@
 import { mkdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { tryAcquireFileLock } from '../platform/lock.ts';
 import { isProcessAlive } from '../platform/process.ts';
 import { safeStorageDirectory } from '../scm/identity.ts';
 import { isRunPhase, parseRunPhase, type RunPhase } from './phases.ts';
+import { tryAcquirePrLock, withPrStateLock } from './pr-lock.ts';
+
+export interface ActiveRunLease {
+  run_id: string;
+  pid: number;
+  mode: 'read' | 'write';
+  task: string;
+  phase: RunPhase;
+  started_at: string;
+  comment_id?: number;
+  trigger_id?: string;
+  execution_id?: number;
+  waiting_for_ci?: boolean;
+}
+
+export interface StopBroadcast {
+  comment_id: number;
+  author?: string;
+  requested_at: string;
+}
+
+export interface PerRunState {
+  repo: string;
+  pr_number: number;
+  run_id: string;
+  mode: 'read' | 'write';
+  task: string;
+  current_head_sha: string;
+  phase: RunPhase;
+  waiting_for_ci: boolean;
+  active: boolean;
+  pid: number;
+  execution_id?: number;
+  updated_at: string;
+}
 
 export interface RunState {
   repo: string; pr_number: number; run_id: string; current_head_sha: string;
@@ -12,6 +46,8 @@ export interface RunState {
   active: boolean; pid: number;
   handled_comment_ids?: number[];
   execution_id?: number;
+  active_runs?: ActiveRunLease[];
+  active_stop?: StopBroadcast;
   // `closed_at` is tombstone-only: it records that this local generation ended. It is not carried
   // into a fresh generation. `closed_through_comment_id` is a durable cross-generation high-water
   // mark: comments retired by /close can never execute again even if SCM redelivers them later.
@@ -53,6 +89,30 @@ export function statePath(root: string, repo: string, number: number) {
   const directory = repo.startsWith('gitlab:') ? safeStorageDirectory(repo) : repo.replace('/', '__');
   return join(root, directory, `pr-${number}.json`);
 }
+export function perRunStatePath(runsRoot: string, runId: string) {
+  return join(runsRoot, runId, 'run-state.json');
+}
+export async function readPerRunState(runsRoot: string, runId: string): Promise<PerRunState | null> {
+  try {
+    const raw: unknown = JSON.parse(await readFile(perRunStatePath(runsRoot, runId), 'utf8'));
+    if (!isRecord(raw)) return null;
+    const normalized: Record<string, unknown> = { ...raw, phase: parseRunPhase(raw.phase) };
+    if (typeof normalized.repo !== 'string' || !Number.isSafeInteger(normalized.pr_number)
+      || typeof normalized.run_id !== 'string' || typeof normalized.active !== 'boolean'
+      || !Number.isSafeInteger(normalized.pid)) return null;
+    return normalized as unknown as PerRunState;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+export async function writePerRunState(runsRoot: string, state: PerRunState) {
+  const path = perRunStatePath(runsRoot, state.run_id);
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temporary, JSON.stringify(state) + '\n');
+  await rename(temporary, path);
+}
 export async function readState(path: string): Promise<RunState | null> {
   try {
     const raw: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -86,18 +146,96 @@ export async function writeState(path: string, state: RunState) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   await writeFile(temporary, JSON.stringify(state) + '\n'); await rename(temporary, path);
 }
+
+export function liveActiveRuns(state: RunState | null): ActiveRunLease[] {
+  if (!state?.active_runs?.length) return [];
+  return state.active_runs.filter(run => pidAlive(run.pid));
+}
+
+export function deadActiveRuns(state: RunState | null): ActiveRunLease[] {
+  if (!state?.active_runs?.length) return [];
+  return state.active_runs.filter(run => !pidAlive(run.pid));
+}
+
+export function hasLiveWorkers(state: RunState | null): boolean {
+  if (!state) return false;
+  if (state.active_runs && state.active_runs.length > 0) {
+    return state.active_runs.some(run => pidAlive(run.pid));
+  }
+  return Boolean(state.active && pidAlive(state.pid));
+}
+
 export function workerStatus(state: RunState | null): 'idle' | 'running' | 'interrupted' {
-  if (!state?.active) return 'idle';
+  if (!state) return 'idle';
+  if (state.active_runs && state.active_runs.length > 0) {
+    if (state.active_runs.some(run => pidAlive(run.pid))) return 'running';
+    return state.active ? 'interrupted' : 'idle';
+  }
+  if (!state.active) return 'idle';
   return pidAlive(state.pid) ? 'running' : 'interrupted';
 }
+
+export function runWorkerStatus(
+  state: RunState | null,
+  runId: string,
+  perRun?: PerRunState | null,
+): 'idle' | 'running' | 'interrupted' {
+  const lease = state?.active_runs?.find(run => run.run_id === runId);
+  if (lease) return pidAlive(lease.pid) ? 'running' : 'interrupted';
+  if (perRun) {
+    if (!perRun.active) return 'idle';
+    return pidAlive(perRun.pid) ? 'running' : 'interrupted';
+  }
+  if (state?.run_id === runId) return workerStatus(state);
+  return 'idle';
+}
+
 export function pidAlive(pid: number): boolean {
   return isProcessAlive(pid);
 }
+
+/**
+ * Atomically read, transform, and write `pr-<number>.json` under the short PR
+ * state mutex so concurrent readers never lose updates to `handled_comment_ids`,
+ * `active_runs`, `active_stop`, or PR-level durable pointers.
+ */
+export async function updatePrState<T>(
+  path: string,
+  mutator: (current: RunState | null) => Promise<{ next: RunState | null; result: T }> | { next: RunState | null; result: T },
+): Promise<T> {
+  return withPrStateLock(path, async () => {
+    const current = await readState(path);
+    const { next, result } = await mutator(current);
+    if (next) await writeState(path, next);
+    return result;
+  });
+}
+
+export function projectTopLevelActiveFields(state: RunState, fallback?: { runId?: string; phase?: RunPhase; pid?: number; waitingForCi?: boolean }): RunState {
+  const live = liveActiveRuns(state);
+  if (live.length > 0) {
+    const lead = live[live.length - 1];
+    state.active = true;
+    state.pid = lead.pid;
+    state.run_id = lead.run_id;
+    state.phase = lead.phase;
+    state.waiting_for_ci = Boolean(lead.waiting_for_ci ?? (lead.phase === 'ci'));
+    if (lead.execution_id !== undefined) state.execution_id = lead.execution_id;
+    return state;
+  }
+  state.active = false;
+  if (fallback?.runId) state.run_id = fallback.runId;
+  if (fallback?.phase) state.phase = fallback.phase;
+  if (fallback?.pid !== undefined) state.pid = fallback.pid;
+  state.waiting_for_ci = fallback?.waitingForCi ?? (state.phase === 'ci');
+  return state;
+}
+
 export async function claimRun(path: string) {
   await mkdir(dirname(path), { recursive: true });
-  const lock = `${path}.lock`;
-  const releaseLock = await tryAcquireFileLock(`${lock}.guard`, 'exclusive', { reentrant: false });
+  const releaseLock = await tryAcquirePrLock(path, 'exclusive');
   if (!releaseLock) return null;
+  const lock = `${path}.lock`;
   try {
     // Respect a still-running worker from the previous PID-file implementation.
     let previous: string | null = null;

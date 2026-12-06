@@ -6,7 +6,7 @@ import { patchpawPaths } from '../config/paths.ts';
 import { readApprovalPlan, updateApprovalPlan } from './approval-plans.ts';
 import { applyRunPhase } from './phases.ts';
 import { readPaused, savePaused } from './resume.ts';
-import { readState, statePath, writeState } from './state.ts';
+import { liveActiveRuns, readPerRunState, readState, statePath, updatePrState, writePerRunState } from './state.ts';
 import type { CommunicationStore } from './communication-store.ts';
 import type { OutboundConnection, OutboundItem, StoredItem } from './outbound.ts';
 
@@ -79,6 +79,12 @@ function stringValue(value: unknown) { return typeof value === 'string' ? value 
 
 function runDir(root: string, runId: string) { return join(patchpawPaths(root).runs, runId); }
 
+function isClosedAfterRun(state: Awaited<ReturnType<typeof readState>>, manifest: JsonObject | null) {
+  if (!state?.closed_at) return false;
+  const startedAt = stringValue(manifest?.started_at);
+  return !startedAt || state.closed_at >= startedAt;
+}
+
 export async function finalizeStaleReview(context: FinalizationContext) {
   const { config, stored, resolveConnection, done } = context;
   const item = stored.item;
@@ -87,6 +93,7 @@ export async function finalizeStaleReview(context: FinalizationContext) {
   const dir = runDir(config.root, source);
   const review = await json(join(dir, 'review.json'));
   if (!review || await json(join(dir, 'review-stale.json'))) return done();
+  const manifest = await json(join(dir, 'manifest.json'));
   let actualHead = '';
   let prState = 'unknown';
   try {
@@ -113,10 +120,19 @@ export async function finalizeStaleReview(context: FinalizationContext) {
   trace.save('review-stale.json', { expected_head: String(item.source.head_sha ?? ''), actual_head: actualHead, pr_state: prState });
   const path = statePath(patchpawPaths(config.root).state, item.repo, item.pr_number);
   const state = await readState(path);
-  if (state?.run_id === source) {
+  const runsRoot = patchpawPaths(config.root).runs;
+  const sourceActive = liveActiveRuns(state).some(run => run.run_id === source);
+  if (!isClosedAfterRun(state, manifest) && !sourceActive && (state?.run_id === source || manifest)) {
     trace.save('result.json', { status: 'review_stale', run_id: source, repo: item.repo, pr_number: item.pr_number,
       final_head_sha: String(item.source.head_sha ?? ''), recovered: true, expected_head: String(item.source.head_sha ?? ''), actual_head: actualHead, pr_state: prState });
-    await writeState(path, applyRunPhase({ ...state, active: false }, 'review_stale'));
+    const perRun = await readPerRunState(runsRoot, source).catch(() => null);
+    if (perRun) {
+      await writePerRunState(runsRoot, { ...perRun, active: false, phase: 'review_stale', updated_at: new Date().toISOString() });
+    }
+    await updatePrState(path, current => {
+      if (!current || current.run_id !== source) return { next: null, result: undefined };
+      return { next: applyRunPhase({ ...current, active: liveActiveRuns(current).length > 0 }, 'review_stale'), result: undefined };
+    });
   }
   return done();
 }
@@ -137,11 +153,20 @@ export async function finalizeReviewDelivery(context: FinalizationContext) {
   const manifest = await json(join(dir, 'manifest.json'));
   const path = statePath(patchpawPaths(config.root).state, item.repo, item.pr_number);
   const state = await readState(path);
-  if (state?.run_id === source) {
+  const runsRoot = patchpawPaths(config.root).runs;
+  const sourceActive = liveActiveRuns(state).some(run => run.run_id === source);
+  if (!isClosedAfterRun(state, manifest) && !sourceActive && (state?.run_id === source || manifest)) {
     const existing = await json(join(dir, 'result.json'));
     if (!existing || existing.status !== 'review_completed') trace.save('result.json', { status: 'review_completed', run_id: source, repo: item.repo,
       pr_number: item.pr_number, final_head_sha: headSha, recovered: item.source.recovered === 1, review, publication });
-    await writeState(path, applyRunPhase({ ...state, active: false, current_head_sha: headSha }, 'review_completed'));
+    const perRun = await readPerRunState(runsRoot, source).catch(() => null);
+    if (perRun) {
+      await writePerRunState(runsRoot, { ...perRun, active: false, phase: 'review_completed', current_head_sha: headSha, updated_at: new Date().toISOString() });
+    }
+    await updatePrState(path, current => {
+      if (!current || current.run_id !== source) return { next: null, result: undefined };
+      return { next: applyRunPhase({ ...current, active: liveActiveRuns(current).length > 0, current_head_sha: headSha }, 'review_completed'), result: undefined };
+    });
     const workspacePath = stringValue(manifest?.workspace_path);
     if (workspacePath) {
       try { await disposeWorkspacePath(config.root, item.repo, workspacePath, trace); } catch { /* next lifecycle can retry cleanup */ }
@@ -179,11 +204,16 @@ export async function finalizeApprovalPlanPublication(context: FinalizationConte
     const publication = { delivery_id: item.delivery_id, remote_id: item.receipt?.id, remote_url: item.receipt?.html_url,
       published_at: item.receipt?.published_at };
     await updateApprovalPlan(path, revision, { status: 'published', publication });
-    const state = await readState(path);
-    if (state?.approval_plan?.plan_id === planId && state.approval_plan.plan_revision === revision) {
-      await writeState(path, applyRunPhase({ ...state, active: false,
-        approval_plan: { ...state.approval_plan, status: 'published', ...publication } }, 'awaiting_approval'));
-    }
+    await updatePrState(path, current => {
+      if (current?.approval_plan?.plan_id === planId && current.approval_plan.plan_revision === revision) {
+        return {
+          next: applyRunPhase({ ...current, active: false,
+            approval_plan: { ...current.approval_plan, status: 'published' as const, ...publication } }, 'awaiting_approval'),
+          result: undefined,
+        };
+      }
+      return { next: null, result: undefined };
+    });
     const paused = await readPaused(path);
     if (paused?.status === 'publication_pending') {
       await savePaused(path, { ...paused, status: 'awaiting_approval', pause_phase: 'awaiting_approval' });

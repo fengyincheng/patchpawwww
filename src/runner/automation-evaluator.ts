@@ -16,8 +16,10 @@ import type {
 import { closeCommunicationStore, openCommunicationStore, type CommunicationStore } from './communication-store.ts';
 import type { AutomationEventRecord, AutomationTriggerContext, AutomationTriggerRecord } from './communication-types.ts';
 import { wakeCommunicationScheduler } from './communication-wake.ts';
+import { maxConcurrentReadsPerPr } from '../config/env.ts';
+import { inspectPrLock } from './pr-lock.ts';
 import { safeError } from './outbound.ts';
-import { readState, statePath, workerStatus } from './state.ts';
+import { readState, statePath } from './state.ts';
 
 const DEFAULT_MERGEABLE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
 const MAX_TRANSIENT_ATTEMPTS = 5;
@@ -596,9 +598,11 @@ export async function dispatchIdleQueuedAutomationTriggers(
   onDispatch: (trigger: AutomationTriggerRecord) => Promise<void> = async () => {},
 ) {
   const heads = await store.listQueuedAutomationTriggerHeads(25);
+  const maxReads = maxConcurrentReadsPerPr();
   for (const trigger of heads) {
-    const prState = await readState(statePath(patchpawPaths(root).state, trigger.repo, trigger.pr_number));
-    if (workerStatus(prState) === 'running') continue;
+    const lock = await inspectPrLock(statePath(patchpawPaths(root).state, trigger.repo, trigger.pr_number));
+    if (lock.exclusiveOwners.length > 0 || lock.exclusiveWaiters.length > 0) continue;
+    if (lock.sharedOwners.length >= maxReads) continue;
     await onDispatch(trigger);
   }
 }

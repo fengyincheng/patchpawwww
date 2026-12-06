@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { createGitHub, type GitHubReader } from '../github/client.ts';
 import { prepareControlPlaneDb } from '../control-plane/db.ts';
-import { claimRun, readState, statePath, workerStatus } from './state.ts';
+import { claimRun, hasLiveWorkers, readState, statePath, workerStatus } from './state.ts';
 import { retryAfterMs } from '../harness/retry.ts';
 import { drainDueDeliveries, OUTBOUND_LOCK_BUSY_RETRY_MS, safeError, type OutboundConnection, type OutboundItem, type StoredItem } from './outbound.ts';
 import { verifyInboundNow } from './inbound-verification.ts';
@@ -79,7 +79,8 @@ async function finalizeDelayedDeliveryOwned(config: SchedulerConfig, stored: Sto
 export async function finalizeDelayedDelivery(config: SchedulerConfig, stored: StoredItem, connection?: FinalizationConnection) {
   const store = await openCommunicationStore(config.root, config.legacyHome);
   const path = statePath(patchpawPaths(config.root).state, stored.item.repo, stored.item.pr_number);
-  if (workerStatus(await readState(path)) === 'running') { await closeCommunicationStore(store); throw new FinalizationBusy(); }
+  const current = await readState(path);
+  if (hasLiveWorkers(current) || workerStatus(current) === 'running') { await closeCommunicationStore(store); throw new FinalizationBusy(); }
   const release = await claimRun(path);
   if (!release) { await closeCommunicationStore(store); throw new FinalizationBusy(); }
   try {

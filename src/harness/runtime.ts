@@ -2,7 +2,13 @@ import { TaskStopped } from '../runner/stop.ts';
 import { createCodingAgent } from '@mastra/core/coding-agent';
 import type { ToolsInput } from '@mastra/core/agent';
 import { Mastra } from '@mastra/core/mastra';
-import { taskMemory, type PRMemory } from './pr-memory.ts';
+import {
+  mergeIsolatedPrMemory,
+  prepareIsolatedPrMemory,
+  taskMemory,
+  type PRMemory,
+  type PreparedIsolatedMemory,
+} from './pr-memory.ts';
 import { Workspace, LocalFilesystem, LocalSandbox, WORKSPACE_TOOLS } from '@mastra/core/workspace';
 import { createTool } from '@mastra/core/tools';
 import { Memory } from '@mastra/memory';
@@ -258,9 +264,7 @@ export function createTaskSession(options: TaskOptions) {
   const sessionId = `${task}-${randomUUID().slice(0, 8)}`;
   const outputBudget = options.execution?.outputBudget ?? resolveOutputBudget(options.execution?.modelSelection.provider.requestOptions ?? {});
   const model = createModel(trace, sessionId, options.execution?.modelSelection);
-  const { storage, state } = taskMemory(options.prMemory, options.runId, trace.dir);
-  const memory = new Memory({ storage, options: { lastMessages: contextPolicy.lastMessages,
-    semanticRecall: false, workingMemory: { enabled: false }, generateTitle: false } });
+  const isolatedMemory = options.prMemory?.isolation === 'isolated_snapshot';
   const readTools = new Set(['mastra_workspace_read_file', 'mastra_workspace_grep', 'mastra_workspace_list_files', 'mastra_workspace_file_stat']);
   const tools = Object.fromEntries(Object.values(WORKSPACE_TOOLS).flatMap(group => Object.values(group)).map(name => [name,
     { enabled: !readOnly || readTools.has(name), requireApproval: false, requireReadBeforeWrite: false, maxOutputTokens: contextPolicy.toolOutputTokens }]));
@@ -269,64 +273,98 @@ export function createTaskSession(options: TaskOptions) {
       env: workspaceCommandEnvironment() }), tools });
   let stopReport: string | undefined;
   let stopping = false;
+  let hasCompletedTurn = false;
   let toolIndex = 0;
   const starts = new Map<string, { index: number; time: number }[]>();
   const staticInstructions = options.execution
     ? `${snapshotInstructions(options.execution, options.templateValues, permissionPhase)}${options.approvalMessage ? `\n\n${options.approvalMessage}` : ''}`
     : `${options.prompt}\n${humanHelpSkill}\n${loadOperation('shared')}`;
-  const agent = createCodingAgent({ id: task, name: `PatchPaw ${task}`, model: model.model, workspace, memory,
-    errorProcessors: [], // Retry policy is centralized at the current provider call, with no hidden second retry stack.
-    instructions: `${staticInstructions}\nNative tool output is capped at ${contextPolicy.toolOutputTokens} tokens. Use offset/limit or focused search when truncated; suggested read size ${contextPolicy.suggestedReadLines} lines.`,
-    tools: {
-      ...taskTools(options, readOnly),
-      ...(options.currentBase && ['review', 'conversation', 'custom', 'conflict'].includes(task) ? currentBaseTools(ws, options.currentBase, trace) : {}),
-      submit_stop_report: createTool({ id: 'submit_stop_report', description: 'Report progress after a human /stop request; preserve unfinished work and wait for further instructions.',
-        inputSchema: z.object({ summary: z.string().min(1).max(12000) }),
-        execute: async ({ summary }) => { stopReport = summary; return { status: 'stopped' }; } }),
-      request_human_help: help.tool,
-      git_diff: createTool({ id: 'git_diff', description: 'Read the changes introduced by this PR from the merge-base of the current target tip and PR HEAD to HEAD. This is the PR diff, not current target-branch file content; use current-base read/search tools for that. Paginate by character offset. Optional path narrows the diff.',
-        inputSchema: z.object({ path: z.string().optional(), offset: z.number().int().nonnegative().default(0) }),
-        execute: async ({ path, offset }) => excerpt((await git(ws.path, ['diff', `${options.currentBase?.sha ?? ws.mainSha}...HEAD`, '--', ...(path ? [validateRepoRelativePath(path)] : [])], trace)).stdout,
-          contextPolicy.evidencePageChars, offset) }),
-      ...(options.evidence ? { read_ci_evidence: createTool({ id: 'read_ci_evidence', description: 'Read actual CI check/job results and failure logs; paginate by character offset.',
-        inputSchema: z.object({ offset: z.number().int().nonnegative().default(0) }),
-        execute: async ({ offset }) => excerpt(JSON.stringify(options.evidence), contextPolicy.evidencePageChars, offset) }) } : {}),
+  const agentInstructions = `${staticInstructions}\nNative tool output is capped at ${contextPolicy.toolOutputTokens} tokens. Use offset/limit or focused search when truncated; suggested read size ${contextPolicy.suggestedReadLines} lines.`;
+  const agentTools = {
+    ...taskTools(options, readOnly),
+    ...(options.currentBase && ['review', 'conversation', 'custom', 'conflict'].includes(task) ? currentBaseTools(ws, options.currentBase, trace) : {}),
+    submit_stop_report: createTool({ id: 'submit_stop_report', description: 'Report progress after a human /stop request; preserve unfinished work and wait for further instructions.',
+      inputSchema: z.object({ summary: z.string().min(1).max(12000) }),
+      execute: async ({ summary }) => { stopReport = summary; return { status: 'stopped' }; } }),
+    request_human_help: help.tool,
+    git_diff: createTool({ id: 'git_diff', description: 'Read the changes introduced by this PR from the merge-base of the current target tip and PR HEAD to HEAD. This is the PR diff, not current target-branch file content; use current-base read/search tools for that. Paginate by character offset. Optional path narrows the diff.',
+      inputSchema: z.object({ path: z.string().optional(), offset: z.number().int().nonnegative().default(0) }),
+      execute: async ({ path, offset }) => excerpt((await git(ws.path, ['diff', `${options.currentBase?.sha ?? ws.mainSha}...HEAD`, '--', ...(path ? [validateRepoRelativePath(path)] : [])], trace)).stdout,
+        contextPolicy.evidencePageChars, offset) }),
+    ...(options.evidence ? { read_ci_evidence: createTool({ id: 'read_ci_evidence', description: 'Read actual CI check/job results and failure logs; paginate by character offset.',
+      inputSchema: z.object({ offset: z.number().int().nonnegative().default(0) }),
+      execute: async ({ offset }) => excerpt(JSON.stringify(options.evidence), contextPolicy.evidencePageChars, offset) }) } : {}),
+  };
+  const agentHooks: NonNullable<Parameters<typeof createCodingAgent>[0]['hooks']> = {
+    beforeToolCall: ({ toolName, input }) => {
+      if (!stopping && options.stopSignal?.aborted) throw new TaskStopped();
+      if (options.preventGitPush && toolName === WORKSPACE_TOOLS.SANDBOX.EXECUTE_COMMAND
+          && typeof input === 'object' && input !== null && 'command' in input
+          && typeof input.command === 'string' && isGitPushCommand(input.command)) {
+        throw new Error('Agent cannot push; the Harness owns writeback.');
+      }
+      const key = toolName + JSON.stringify(input);
+      const list = starts.get(key) ?? [];
+      const item = { index: ++toolIndex, time: Date.now() }; list.push(item); starts.set(key, list);
+      // Args are persisted bounded: edit/write tool args embed full file contents.
+      const args = bounded(input);
+      trace.emit('tool_start', { task, index: item.index, tool: toolName,
+        args: args.truncated ? args.excerpt : input, args_chars: args.chars, args_sha256: args.truncated ? args.sha256 : undefined });
     },
-    hooks: {
-      beforeToolCall: ({ toolName, input }) => {
-        if (!stopping && options.stopSignal?.aborted) throw new TaskStopped();
-        if (options.preventGitPush && toolName === WORKSPACE_TOOLS.SANDBOX.EXECUTE_COMMAND
-            && typeof input === 'object' && input !== null && 'command' in input
-            && typeof input.command === 'string' && isGitPushCommand(input.command)) {
-          throw new Error('Agent cannot push; the Harness owns writeback.');
-        }
-        const key = toolName + JSON.stringify(input);
-        const list = starts.get(key) ?? [];
-        const item = { index: ++toolIndex, time: Date.now() }; list.push(item); starts.set(key, list);
-        // Args are persisted bounded: edit/write tool args embed full file contents.
-        const args = bounded(input);
-        trace.emit('tool_start', { task, index: item.index, tool: toolName,
-          args: args.truncated ? args.excerpt : input, args_chars: args.chars, args_sha256: args.truncated ? args.sha256 : undefined });
-      },
-      afterToolCall: ({ toolName, input, output, error }) => {
-        const item = starts.get(toolName + JSON.stringify(input))?.shift();
-        const serialized = JSON.stringify(output) ?? '';
-        const exitMatch = typeof output === 'string' ? output.match(/Exit code: (-?\d+)/) : null;
-        const foregroundCommand = toolName === 'mastra_workspace_execute_command' && !(input as { background?: boolean })?.background;
-        // The durable trace keeps diagnostic facts plus a bounded excerpt and fingerprint;
-        // the Agent saw the full output, but trace.jsonl must not grow without limit.
-        const payload = bounded(serialized);
-        const args = bounded(input);
-        trace.emit('tool_end', { task, index: item?.index, tool: toolName,
-          args: args.truncated ? args.excerpt : input,
-          duration_ms: item ? Date.now() - item.time : null, result_chars: serialized.length,
-          output_excerpt: payload.excerpt, output_sha256: payload.sha256, output_truncated: payload.truncated,
-          exit_code: exitMatch ? Number(exitMatch[1]) : foregroundCommand && !error ? 0 : null,
-          truncated: isOutputTruncated(output), error: error ? String(error) : null });
-      },
+    afterToolCall: ({ toolName, input, output, error }) => {
+      const item = starts.get(toolName + JSON.stringify(input))?.shift();
+      const serialized = JSON.stringify(output) ?? '';
+      const exitMatch = typeof output === 'string' ? output.match(/Exit code: (-?\d+)/) : null;
+      const foregroundCommand = toolName === 'mastra_workspace_execute_command' && !(input as { background?: boolean })?.background;
+      // The durable trace keeps diagnostic facts plus a bounded excerpt and fingerprint;
+      // the Agent saw the full output, but trace.jsonl must not grow without limit.
+      const payload = bounded(serialized);
+      const args = bounded(input);
+      trace.emit('tool_end', { task, index: item?.index, tool: toolName,
+        args: args.truncated ? args.excerpt : input,
+        duration_ms: item ? Date.now() - item.time : null, result_chars: serialized.length,
+        output_excerpt: payload.excerpt, output_sha256: payload.sha256, output_truncated: payload.truncated,
+        exit_code: exitMatch ? Number(exitMatch[1]) : foregroundCommand && !error ? 0 : null,
+        truncated: isOutputTruncated(output), error: error ? String(error) : null });
     },
-  });
-  const mastra = new Mastra({ agents: { [task]: agent }, storage, logger: false });
+  };
+
+  type SessionRuntime = {
+    storage: ReturnType<typeof taskMemory>['storage'];
+    state: ReturnType<typeof taskMemory>['state'];
+    memory: Memory;
+    mastra: Mastra;
+    preparedMemory?: PreparedIsolatedMemory;
+  };
+
+  const buildRuntime = (preparedMemory?: PreparedIsolatedMemory): SessionRuntime => {
+    const { storage, state } = taskMemory(options.prMemory, options.runId, trace.dir);
+    const memory = new Memory({ storage, options: { lastMessages: contextPolicy.lastMessages,
+      semanticRecall: false, workingMemory: { enabled: false }, generateTitle: false } });
+    const agent = createCodingAgent({ id: task, name: `PatchPaw ${task}`, model: model.model, workspace, memory,
+      errorProcessors: [], // Retry policy is centralized at the current provider call, with no hidden second retry stack.
+      instructions: agentInstructions,
+      tools: agentTools,
+      hooks: agentHooks,
+    });
+    const mastra = new Mastra({ agents: { [task]: agent }, storage, logger: false });
+    return { storage, state, memory, mastra, preparedMemory };
+  };
+
+  let syncRuntime: SessionRuntime | undefined = isolatedMemory ? undefined : buildRuntime();
+  let runtimePromise: Promise<SessionRuntime> | undefined;
+  const ensureRuntime = async (): Promise<SessionRuntime> => {
+    if (syncRuntime) return syncRuntime;
+    runtimePromise ??= (async () => {
+      const prepared = options.prMemory ? await prepareIsolatedPrMemory(options.prMemory, trace.dir) : undefined;
+      if (prepared) trace.emit('pr_memory_isolated', { thread: prepared.threadId, baseline_messages: prepared.baselineMessageIds.size });
+      const runtime = buildRuntime(prepared);
+      syncRuntime = runtime;
+      return runtime;
+    })();
+    return runtimePromise;
+  };
+  const initialThreadState = taskMemory(options.prMemory, options.runId, trace.dir).state;
   let turn = 0;
   const signal = AbortSignal.timeout(budget.taskMs);
   const interrupt = () => { void workspace.sandbox?.stop?.().catch(() => {}); };
@@ -334,6 +372,7 @@ export function createTaskSession(options: TaskOptions) {
   let stopSession: () => Promise<never>;
 
   const generateTurn = async (prompt: string, phase: AgentTurnPhase, index: number) => {
+    const runtime = await ensureRuntime();
     const maxSteps = phase === 'execution' ? budget.maxSteps
       : phase === 'final_answer' ? budget.finalAnswerSteps : budget.closeoutSteps;
     const activeTools = phase === 'stop' ? ['submit_stop_report']
@@ -344,8 +383,8 @@ export function createTaskSession(options: TaskOptions) {
       : phase === 'final_answer'
         ? AbortSignal.any([AbortSignal.timeout(budget.finalAnswerMs), ...(options.stopSignal ? [options.stopSignal] : [])])
         : phase === 'closeout' ? AbortSignal.timeout(budget.closeoutMs) : AbortSignal.timeout(budget.closeoutMs);
-    trace.emit('task_turn_start', { task, turn: index, prompt, thread: state.thread, phase, closeout: phase === 'closeout' || phase === 'stop' });
-    const result = await mastra.getAgent(task).generate(prompt, { memory: state, maxSteps,
+    trace.emit('task_turn_start', { task, turn: index, prompt, thread: runtime.state.thread, phase, closeout: phase === 'closeout' || phase === 'stop' });
+    const result = await runtime.mastra.getAgent(task).generate(prompt, { memory: runtime.state, maxSteps,
       abortSignal,
       activeTools,
       prepareStep: ({ stepNumber, systemMessages, tools }) => {
@@ -464,9 +503,11 @@ export function createTaskSession(options: TaskOptions) {
   stopSession = async () => {
     if (stopping) throw new TaskStopped(stopReport ?? new TaskStopped().message);
     stopping = true;
+    hasCompletedTurn = false;
     await workspace.sandbox?.stop?.();
-    await memory.settled();
-    trace.emit('human_stop_closeout_started', { task, thread: state.thread });
+    const runtime = syncRuntime;
+    if (runtime) await runtime.memory.settled();
+    trace.emit('human_stop_closeout_started', { task, thread: initialThreadState.thread });
     try {
       const closeout = renderRuntimePrompt(options, 'stop-closeout', { humanMessage: JSON.stringify(options.stopRequest?.() ?? null) }, true);
       if (closeout) await generateTurn(closeout, 'stop', ++turn);
@@ -475,12 +516,12 @@ export function createTaskSession(options: TaskOptions) {
       trace.emit('human_stop_closeout_failed', { message: error instanceof Error ? error.message : String(error) });
     }
     const summary = stopReport ?? new TaskStopped().message;
-    trace.save('stop-report.json', { status: 'stopped', source: stopReport ? 'agent' : 'harness', summary, thread: state.thread });
+    trace.save('stop-report.json', { status: 'stopped', source: stopReport ? 'agent' : 'harness', summary, thread: initialThreadState.thread });
     throw new TaskStopped(summary);
   };
 
   return {
-    thread: state.thread,
+    thread: initialThreadState.thread,
     async freeze() { await workspace.sandbox?.stop?.(); },
     async turnResult(prompt: string, closeout: boolean | 'stop' = false): Promise<TaskTurnResult> {
       if (closeout) {
@@ -490,9 +531,16 @@ export function createTaskSession(options: TaskOptions) {
       }
       const index = ++turn;
       try {
-        return await finishTurn(await generateTurn(prompt, 'execution', index));
+        const result = await finishTurn(await generateTurn(prompt, 'execution', index));
+        hasCompletedTurn = true;
+        return result;
       } catch (error) {
-        if (error instanceof ExecutionBudgetExhausted && error.details.phase === 'execution') return await finalAnswer(error.details.reason);
+        if (error instanceof ExecutionBudgetExhausted && error.details.phase === 'execution') {
+          const result = await finalAnswer(error.details.reason);
+          hasCompletedTurn = true;
+          return result;
+        }
+        hasCompletedTurn = false;
         throw error;
       }
     },
@@ -500,7 +548,28 @@ export function createTaskSession(options: TaskOptions) {
       return (await this.turnResult(prompt, closeout)).text;
     },
     async stop(): Promise<never> { return await stopSession(); },
-    async close() { options.stopSignal?.removeEventListener('abort', interrupt); try { await memory.settled(); } finally { try { await workspace.destroy(); } finally { await storage.close(); } } },
+    async close() {
+      options.stopSignal?.removeEventListener('abort', interrupt);
+      const runtime = syncRuntime;
+      try {
+        if (runtime) await runtime.memory.settled();
+      } finally {
+        try {
+          await workspace.destroy();
+        } finally {
+          if (runtime) {
+            await runtime.storage.close();
+            if (runtime.preparedMemory && hasCompletedTurn) {
+              const merged = await mergeIsolatedPrMemory(runtime.preparedMemory).catch(error => {
+                trace.emit('pr_memory_merge_failed', { message: error instanceof Error ? error.message : String(error) });
+                return 0;
+              });
+              if (merged > 0) trace.emit('pr_memory_merged', { thread: runtime.preparedMemory.threadId, merged_messages: merged });
+            }
+          }
+        }
+      }
+    },
   };
 }
 

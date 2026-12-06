@@ -76,12 +76,12 @@ try {
       const { data: installation } = await github.app.rest.apps.getRepoInstallation({ owner, repo });
       return { client: github.installation(installation.id), botLogin: config.botLogin };
     },
-    onAutomationTrigger: trigger => dispatchAutomationTrigger(runtimeHome, trigger, projectRoot),
+    onAutomationTrigger: trigger => dispatchAutomationTrigger(runtimeHome, trigger, projectRoot, { botLogin: config.botLogin, appSlug: config.appSlug }),
   }, github,
-    comment => dispatchHumanReply(runtimeHome, comment, projectRoot));
+    comment => dispatchHumanReply(runtimeHome, comment, projectRoot, { botLogin: config.botLogin, appSlug: config.appSlug }));
   await communication.ready;
   const app = buildServer({ ...config, root: runtimeHome, botLogin: config.botLogin, gitlabWebhooks }, github, true,
-    comment => dispatchHumanReply(runtimeHome, comment, projectRoot));
+    comment => dispatchHumanReply(runtimeHome, comment, projectRoot, { botLogin: config.botLogin, appSlug: config.appSlug }));
   await app.listen({ host: config.listenHost, port: config.port });
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.once(signal, () => { communication?.stop(); void app.close(); });
