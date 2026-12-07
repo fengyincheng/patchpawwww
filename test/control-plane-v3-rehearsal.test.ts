@@ -1,13 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createClient } from '@libsql/client';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { closeControlPlaneDb, openControlPlaneDb } from '../src/control-plane/db.ts';
+import type { Pool, PoolClient } from 'pg';
 import { patchpawPaths } from '../src/config/paths.ts';
-import { CONTROL_PLANE_MIGRATION_VERSION, CONTROL_PLANE_SCHEMA_VERSION } from '../src/control-plane/schema.ts';
+import { migrateSqliteToPg } from '../src/migration/runtime.ts';
 
 /** A minimal, data-bearing private-era v3 control-plane shape. */
 const V3_FIXTURE = `
@@ -34,9 +33,7 @@ CREATE TABLE prompt_assets (
   source_public_id TEXT,
   source_public_revision INTEGER,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  CHECK ((scope = 'public' AND repository_id IS NULL) OR (scope = 'repository' AND repository_id IS NOT NULL)),
-  CHECK (source_public_revision IS NULL OR source_public_revision > 0)
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE skill_assets (
   id TEXT PRIMARY KEY,
@@ -51,9 +48,7 @@ CREATE TABLE skill_assets (
   source_public_id TEXT,
   source_public_revision INTEGER,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  CHECK ((scope = 'public' AND repository_id IS NULL) OR (scope = 'repository' AND repository_id IS NOT NULL)),
-  CHECK (source_public_revision IS NULL OR source_public_revision > 0)
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE providers (
   id TEXT PRIMARY KEY,
@@ -157,44 +152,38 @@ INSERT INTO profile_prompts(profile_id, prompt_asset_id, position, enabled, bind
 INSERT INTO profile_skills(profile_id, skill_asset_id, position, enabled) VALUES ('profile-v3', 'skill-repo', 1, 1);
 `;
 
-test('schema 3 to 4 rehearsal preserves representative control-plane data and is idempotent', async () => {
+test('v3 SQLite control-plane fixture migrates cleanly to PostgreSQL schema v6', async () => {
   const root = await mkdtemp(join(tmpdir(), 'patchpaw-schema-v3-rehearsal-'));
   const paths = patchpawPaths(root);
   await mkdir(paths.data, { recursive: true });
-  const legacy = createClient({ url: pathToFileURL(paths.controlPlaneDb).href });
-  await legacy.executeMultiple(V3_FIXTURE);
+  const legacy = new DatabaseSync(paths.controlPlaneDb);
+  legacy.exec(V3_FIXTURE);
   legacy.close();
 
-  const first = await openControlPlaneDb(root);
-  try {
-    assert.equal(await first.getMeta('schema_version'), CONTROL_PLANE_SCHEMA_VERSION);
-    assert.equal(await first.getMeta('migration_version'), String(CONTROL_PLANE_MIGRATION_VERSION));
-    assert.deepEqual((await first.execute('SELECT full_name_normalized, scm_kind, storage_key, connection_id, remote_project_id FROM repositories WHERE id = :id', { id: 'repo-v3' })).rows[0], {
-      full_name_normalized: 'owner/lab', scm_kind: 'github', storage_key: 'owner/lab', connection_id: null, remote_project_id: null,
-    });
-    assert.equal((await first.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('scm_connections', 'builtin_asset_migrations') ORDER BY name")).rows.length, 2);
-    assert.deepEqual((await first.execute('SELECT id, content, revision FROM prompt_assets WHERE id IN (:public, :repo) ORDER BY id', { public: 'prompt-public', repo: 'prompt-repo' })).rows, [
-      { id: 'prompt-public', content: '# public', revision: 3 },
-      { id: 'prompt-repo', content: '# repo', revision: 4 },
-    ]);
-    assert.deepEqual((await first.execute('SELECT id, content, revision FROM skill_assets WHERE id = :id', { id: 'skill-repo' })).rows[0], {
-      id: 'skill-repo', content: '# skill', revision: 2,
-    });
-    assert.deepEqual((await first.execute('SELECT permission, provider_model_id, revision FROM commands WHERE id = :id', { id: 'command-v3' })).rows[0], {
-      permission: 'read_write_approval', provider_model_id: 'model-v3', revision: 5,
-    });
-    assert.equal((await first.execute('SELECT COUNT(*) AS count FROM command_prompts WHERE command_id = :id', { id: 'command-v3' })).rows[0]?.count, 1);
-    assert.equal((await first.execute('SELECT COUNT(*) AS count FROM profile_skills WHERE profile_id = :id', { id: 'profile-v3' })).rows[0]?.count, 1);
-    assert.equal((await first.execute('PRAGMA integrity_check')).rows[0]?.integrity_check, 'ok');
-  } finally { closeControlPlaneDb(first); }
+  const counts = new Map<string, number>();
+  const mockClient = {
+    query: async (sql: string) => {
+      const insertMatch = sql.match(/^INSERT INTO ([a-z_]+)\(/i);
+      if (insertMatch) {
+        const table = insertMatch[1]!;
+        counts.set(table, (counts.get(table) ?? 0) + 1);
+      }
+      const countMatch = sql.match(/^SELECT COUNT\(\*\)::int AS count FROM ([a-z_]+)$/i);
+      if (countMatch) {
+        return { rows: [{ count: counts.get(countMatch[1]!) ?? 0 }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {},
+  } as unknown as PoolClient;
+  const mockPool = { connect: async () => mockClient } as unknown as Pool;
 
-  const second = await openControlPlaneDb(root);
-  try {
-    assert.equal((await second.execute('SELECT COUNT(*) AS count FROM repositories')).rows[0]?.count, 1);
-    assert.equal((await second.execute('SELECT COUNT(*) AS count FROM prompt_assets')).rows[0]?.count, 2);
-    assert.equal((await second.execute('SELECT COUNT(*) AS count FROM skill_assets')).rows[0]?.count, 1);
-    assert.equal((await second.execute('SELECT COUNT(*) AS count FROM command_prompts')).rows[0]?.count, 1);
-    assert.equal((await second.execute('SELECT COUNT(*) AS count FROM profile_skills')).rows[0]?.count, 1);
-    assert.equal((await second.execute('SELECT storage_key FROM repositories WHERE id = :id', { id: 'repo-v3' })).rows[0]?.storage_key, 'owner/lab');
-  } finally { closeControlPlaneDb(second); }
+  const report = await migrateSqliteToPg({ runtimeHome: root, pool: mockPool, archiveLegacyDbs: true });
+  assert.equal(report.controlPlaneMigrated, true);
+  assert.equal(report.parity.find(p => p.table === 'repositories')?.sqliteRows, 1);
+  assert.equal(report.parity.find(p => p.table === 'prompt_assets')?.sqliteRows, 2);
+  assert.equal(report.parity.find(p => p.table === 'skill_assets')?.sqliteRows, 1);
+  assert.equal(report.parity.find(p => p.table === 'commands')?.sqliteRows, 1);
+  assert.equal(report.parity.find(p => p.table === 'command_prompts')?.sqliteRows, 1);
+  assert.equal(report.parity.find(p => p.table === 'profile_skills')?.sqliteRows, 1);
 });

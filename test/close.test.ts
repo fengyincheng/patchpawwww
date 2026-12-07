@@ -9,7 +9,7 @@ import { runPullRequest } from '../src/runner/pull-request.ts';
 import { saveHumanReply } from '../src/runner/human-feedback.ts';
 import { statePath, readState, writeState } from '../src/runner/state.ts';
 import { readPaused, savePaused } from '../src/runner/resume.ts';
-import { prMemoryPath } from '../src/harness/pr-memory.ts';
+import { getInMemoryPrMemoryStore, prMemoryPath, prThreadId } from '../src/harness/pr-memory.ts';
 import { snapshotPRDir } from '../src/github/snapshot.ts';
 import { ensureRepo, fetchPRState, createWorktree, removeWorktree, disposeWorkspacePath, repoCachePath, runWorkspacePath } from '../src/workspace/repo-store.ts';
 import { Trace } from '../src/harness/trace.ts';
@@ -17,7 +17,7 @@ import { fixture, type Fixture } from './helpers/pr-fixture.ts';
 import { listOutbound } from '../src/runner/outbound.ts';
 import { startOutboundScheduler } from '../src/runner/outbound-scheduler.ts';
 import { persistInboundComment, verifyInboundNow } from '../src/runner/inbound-verification.ts';
-import { closeCommunicationStore, communicationDbPath, openCommunicationStore } from '../src/runner/communication-store.ts';
+import { closeCommunicationStore, openCommunicationStore } from '../src/runner/communication-store.ts';
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const execFileAsync = promisify(execFile);
@@ -135,7 +135,7 @@ test('/close retires one PR generation and preserves the shared repo, other PRs 
 
 test('an active task refuses /close mechanically without deleting anything', async t => {
   const f = await fixture(t, false);
-  const seeded = await seedPR(f, 7, { paused: true, memory: false });
+  const seeded = await seedPR(f, 7, { paused: true });
   await f.mention('@patchpawwww 请介绍当前状态', 110);
   let injected = false;
   f.control.holdModel = async () => {
@@ -163,14 +163,50 @@ test('an active task refuses /close mechanically without deleting anything', asy
 test('retired commands never replay and the next mention starts a fresh generation', async t => {
   const f = await fixture(t, false);
   const path = statePath(join(f.root, 'data/state'), 'owner/lab', 7);
-  const memory = prMemoryPath(join(f.root, 'data/memory'), 'owner/lab', 7);
+  const memoryRoot = join(f.root, 'data/memory');
+  const store = getInMemoryPrMemoryStore(memoryRoot);
+  const threadId = prThreadId('owner/lab', 7);
+
+  // Seed PR-scoped, REPO-scoped, and USER-scoped long-term memories to verify /close scoping.
+  await store.upsertMemoryItem({
+    scopeType: 'pr',
+    scopeKey: threadId,
+    generation: 1,
+    factKey: 'pr_temp_note',
+    kind: 'pr_note',
+    authorityTier: 'auto_extracted',
+    content: 'PR-scoped ephemeral note',
+  });
+  await store.upsertMemoryItem({
+    scopeType: 'repo',
+    scopeKey: 'owner/lab',
+    factKey: 'repo_rule_1',
+    kind: 'repo_rule',
+    authorityTier: 'manual',
+    content: 'REPO-scoped permanent rule',
+  });
+  await store.upsertMemoryItem({
+    scopeType: 'user',
+    scopeKey: 'owner',
+    factKey: 'user_pref_1',
+    kind: 'user_pref',
+    authorityTier: 'explicit_declaration',
+    content: 'USER-scoped permanent preference',
+  });
+
   await f.mention('@patchpawwww 第一代对话', 100);
   const first = await runPullRequest(f.config, 'owner/lab', 7);
   assert.equal(first.status, 'conversation_completed');
-  assert.ok((await stat(memory)).isFile());
+  const beforeClose = await store.loadSnapshot({ threadId, repoNormalized: 'owner/lab', prNumber: 7 });
+  assert.ok(beforeClose.messages.length > 0, 'Option A committed PR messages after completed turn');
+
   await f.mention('@patchpawwww /close', 101);
   assert.equal((await runPullRequest(f.config, 'owner/lab', 7)).status, 'closed');
-  await assert.rejects(stat(memory), { code: 'ENOENT' });
+  const afterClose = await store.loadSnapshot({ threadId, repoNormalized: 'owner/lab', prNumber: 7 });
+  assert.equal(afterClose.messages.length, 0, 'pr_threads and pr_messages hard-deleted on /close');
+  assert.equal((await store.listMemoryItems({ scopeType: 'pr', scopeKey: threadId })).length, 0, 'PR-scoped memory deleted');
+  assert.equal((await store.listMemoryItems({ scopeType: 'repo', scopeKey: 'owner/lab' })).length, 1, 'REPO memory preserved on /close');
+  assert.equal((await store.listMemoryItems({ scopeType: 'user', scopeKey: 'owner' })).length, 1, 'USER memory preserved on /close');
   await assert.rejects(stat(join(f.root, 'runs', first.run_id!)), { code: 'ENOENT' });
   // Webhook redelivery of retired comments cannot resurrect them after the inbox was cleaned.
   await f.mention('@patchpawwww 第一代对话', 100);
@@ -189,7 +225,8 @@ test('retired commands never replay and the next mention starts a fresh generati
   const freshState = await readState(path);
   assert.equal(freshState?.closed_at, undefined, 'the generation tombstone does not carry into a fresh generation');
   assert.equal(freshState?.closed_through_comment_id, 101, 'the high-water mark survives into the new generation');
-  assert.ok((await stat(memory)).isFile(), 'the memory database is recreated empty');
+  const secondSnap = await store.loadSnapshot({ threadId, repoNormalized: 'owner/lab', prNumber: 7 });
+  assert.ok(secondSnap.messages.length > 0, 'new generation committed its own messages cleanly');
   // Closing the second generation repeats the visible sequence and stays harmless.
   const posted = f.calls.filter(c => c.body && c.path.endsWith('/issues/7/comments')).length;
   await f.mention('@patchpawwww /close', 103);
@@ -198,7 +235,9 @@ test('retired commands never replay and the next mention starts a fresh generati
   const closed = await readState(path);
   assert.equal(closed?.phase, 'closed');
   assert.equal(closed?.closed_through_comment_id, 103);
-  await assert.rejects(stat(memory), { code: 'ENOENT' });
+  assert.equal((await store.loadSnapshot({ threadId, repoNormalized: 'owner/lab', prNumber: 7 })).messages.length, 0);
+  assert.equal((await store.listMemoryItems({ scopeType: 'repo', scopeKey: 'owner/lab' })).length, 1, 'REPO memory still preserved');
+  assert.equal((await store.listMemoryItems({ scopeType: 'user', scopeKey: 'owner' })).length, 1, 'USER memory still preserved');
   const comments = f.calls.filter(c => c.body && c.path.endsWith('/issues/7/comments')).slice(posted);
   assert.equal(comments.length, 2);
   assert.match(comments[0].body.body, /开始清理/);
@@ -399,7 +438,12 @@ test('/close high-water retires an inbound row already durable in SQLite', async
   assert.equal((await runPullRequest(f.config, 'owner/lab', 7)).status, 'closed');
   const tombstone = await readState(statePath(join(f.root, 'data/state'), 'owner/lab', 7));
   assert.equal(tombstone?.closed_through_comment_id, 120);
-  assert.ok((await stat(communicationDbPath(f.root))).isFile(), '/close leaves communication.db intact');
+  const commBeforeVerify = await openCommunicationStore(f.root);
+  try {
+    assert.ok(await commBeforeVerify.getInbound('owner/lab', 7, 120), '/close leaves communication store intact');
+  } finally {
+    await closeCommunicationStore(commBeforeVerify);
+  }
 
   const result = await verifyInboundNow(f.root, inbound, {
     async readPullRequest(_installation, repo, number) {
@@ -415,7 +459,7 @@ test('/close high-water retires an inbound row already durable in SQLite', async
 
 test('a refused /close stays retired forever even when the refusal notice cannot be published', async t => {
   const f = await fixture(t, false);
-  const seeded = await seedPR(f, 7, { paused: true, memory: false });
+  const seeded = await seedPR(f, 7, { paused: true });
   await f.mention('@patchpawwww 请介绍当前状态', 110);
   let injected = false;
   f.control.holdModel = async () => {

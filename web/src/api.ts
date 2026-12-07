@@ -4,6 +4,9 @@ export type Permission = 'read_only' | 'read_write' | 'read_write_approval';
 export type BindingKind = 'main' | 'common' | 'auxiliary';
 export type WorkflowTriggerType = 'pr_opened' | 'pr_synchronized' | 'pr_labeled' | 'ci_failed' | 'pr_conflicted';
 export type AutomationTriggerStatus = 'pending_check' | 'queued' | 'running' | 'dispatched' | 'skipped' | 'failed';
+export type ActorPermissionTier = 'blocked' | 'lv0' | 'lv1' | 'lv2';
+export type MemoryAuthorityTier = 'manual' | 'explicit_declaration' | 'auto_extracted';
+export type MemoryStatus = 'active' | 'deleted';
 
 export interface Repository {
   id: string;
@@ -97,11 +100,67 @@ export interface Provider {
   credential_ref: string | null;
   credential_configured: boolean;
   request_options: Record<string, string | number | boolean>;
+  embedding_enabled: boolean;
+  embedding_model: string | null;
+  embedding_dimension: number | null;
+  embedding_base_url: string | null;
   enabled: boolean;
   revision: number;
   created_at: string;
   updated_at: string;
   models?: Model[];
+}
+
+export interface GlobalAccessPolicy {
+  allow_stranger_lv0: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GlobalActorPermission {
+  id: string;
+  github_user_id: string;
+  login_cached: string | null;
+  tier: ActorPermissionTier;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepoAccessPolicy {
+  repository_id: string;
+  inherit_global: boolean;
+  allow_stranger_lv0: boolean;
+  effective_allow_stranger_lv0: boolean;
+  global_allow_stranger_lv0: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepoActorPermission {
+  id: string;
+  repository_id: string;
+  github_user_id: string;
+  login_cached: string | null;
+  tier: ActorPermissionTier;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepoMemoryItem {
+  id: string;
+  repository_id: string;
+  scope_type: 'repo';
+  scope_key: string;
+  fact_key: string;
+  kind: string;
+  authority_tier: MemoryAuthorityTier;
+  source_actor_id: string | null;
+  source_run_id: string | null;
+  content: string;
+  keywords: string[];
+  status: MemoryStatus;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface PromptBinding {
@@ -386,6 +445,40 @@ export const adminApi = {
   },
   runTrace: (runId: string) => request<TraceProjection>(`/api/admin/runs/${encodeURIComponent(runId)}/trace`),
   resolveRunTrace: (query: string) => request<TraceProjection>(`/api/admin/runs/resolve?q=${encodeURIComponent(query)}`),
+  globalAccessPolicy: () => request<GlobalAccessPolicy>('/api/admin/global-access-policy'),
+  updateGlobalAccessPolicy: (allowStrangerLv0: boolean) =>
+    request<GlobalAccessPolicy>('/api/admin/global-access-policy', {
+      method: 'PUT',
+      body: JSON.stringify({ allow_stranger_lv0: allowStrangerLv0 }),
+    }),
+  globalActorPermissions: () => request<GlobalActorPermission[]>('/api/admin/global-actor-permissions'),
+  createGlobalActorPermission: (body: RepoActorPermissionPayload) =>
+    request<GlobalActorPermission>('/api/admin/global-actor-permissions', json(body)),
+  updateGlobalActorPermission: (id: string, body: RepoActorPermissionPatch) =>
+    request<GlobalActorPermission>(`/api/admin/global-actor-permissions/${encodeURIComponent(id)}`, patch(body)),
+  deleteGlobalActorPermission: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/admin/global-actor-permissions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  accessPolicy: (repo: string) => request<RepoAccessPolicy>(`/api/admin/repositories/${encodedRepo(repo)}/access-policy`),
+  updateAccessPolicy: (repo: string, body: { inherit_global?: boolean; allow_stranger_lv0?: boolean }) =>
+    request<RepoAccessPolicy>(`/api/admin/repositories/${encodedRepo(repo)}/access-policy`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  actorPermissions: (repo: string) => request<RepoActorPermission[]>(`/api/admin/repositories/${encodedRepo(repo)}/actor-permissions`),
+  createActorPermission: (repo: string, body: RepoActorPermissionPayload) =>
+    request<RepoActorPermission>(`/api/admin/repositories/${encodedRepo(repo)}/actor-permissions`, json(body)),
+  updateActorPermission: (repo: string, id: string, body: RepoActorPermissionPatch) =>
+    request<RepoActorPermission>(`/api/admin/repositories/${encodedRepo(repo)}/actor-permissions/${encodeURIComponent(id)}`, patch(body)),
+  deleteActorPermission: (repo: string, id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/admin/repositories/${encodedRepo(repo)}/actor-permissions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  repositoryMemories: (repo: string, status: 'active' | 'deleted' | 'all' = 'active') =>
+    request<RepoMemoryItem[]>(`/api/admin/repositories/${encodedRepo(repo)}/memories?status=${encodeURIComponent(status)}`),
+  createRepositoryMemory: (repo: string, body: RepoMemoryCreatePayload) =>
+    request<RepoMemoryItem>(`/api/admin/repositories/${encodedRepo(repo)}/memories`, json(body)),
+  updateRepositoryMemory: (repo: string, id: string, body: RepoMemoryPatchPayload) =>
+    request<RepoMemoryItem>(`/api/admin/repositories/${encodedRepo(repo)}/memories/${encodeURIComponent(id)}`, patch(body)),
+  deleteRepositoryMemory: (repo: string, id: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/admin/repositories/${encodedRepo(repo)}/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
 export type TraceCardKind =
@@ -581,7 +674,41 @@ export interface TraceProjection {
 
 export interface PromptPayload { slug: string; title: string; role?: string | null; content: string; enabled?: boolean }
 export interface SkillPayload { slug: string; title: string; description?: string; content: string; enabled?: boolean }
-export interface ProviderPayload { type: ProviderType; display_name: string; base_url: string; credential_ref?: string | null; request_options?: Record<string, string | number | boolean>; enabled?: boolean }
+export interface ProviderPayload {
+  type: ProviderType;
+  display_name: string;
+  base_url: string;
+  credential_ref?: string | null;
+  request_options?: Record<string, string | number | boolean>;
+  embedding_enabled?: boolean;
+  embedding_model?: string | null;
+  embedding_dimension?: number | null;
+  embedding_base_url?: string | null;
+  enabled?: boolean;
+}
+export interface RepoActorPermissionPayload {
+  github_user_id: string;
+  login_cached?: string | null;
+  tier: ActorPermissionTier;
+}
+export interface RepoActorPermissionPatch {
+  github_user_id?: string;
+  login_cached?: string | null;
+  tier?: ActorPermissionTier;
+}
+export interface RepoMemoryCreatePayload {
+  fact_key?: string;
+  kind?: string;
+  content: string;
+  keywords?: string[];
+}
+export interface RepoMemoryPatchPayload {
+  fact_key?: string;
+  kind?: string;
+  content?: string;
+  keywords?: string[];
+  status?: MemoryStatus;
+}
 export interface ScmConnectionPayload { id?: string; kind: 'gitlab'; instance_url: string; webhook_mode?: 'secret' | 'signing'; bot_user_id?: string | null; bot_login?: string | null; project_ids: string[]; enabled?: boolean }
 export interface ModelPayload { model_identifier: string; display_name?: string; enabled?: boolean }
 export interface CommandPayload {

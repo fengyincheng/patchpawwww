@@ -13,6 +13,7 @@ import { enqueueCommentDelivery, enqueueReviewDelivery, deliverImmediately, list
 import { wakeCommunicationScheduler } from '../src/runner/communication-wake.ts';
 import { startOutboundScheduler, type SchedulerConfig } from '../src/runner/outbound-scheduler.ts';
 import { closeCommunicationStore, openCommunicationStore } from '../src/runner/communication-store.ts';
+import { hasConfiguredDatabaseUrl } from '../src/db/pool.ts';
 
 async function updateOutbound(root: string, deliveryId: string, fields: { status?: string; nextAttemptAt?: string; sendingUntilAt?: string | null; receipt?: unknown; nextFinalizationAt?: string | null; lifecycleStatus?: string }) {
   const store = await openCommunicationStore(root);
@@ -173,23 +174,75 @@ test('producer wake failure is observable after a durable enqueue', async () => 
 test('a child process can wake the ready scheduler over the Unix socket', async () => {
   const root = await mkdtemp(join(tmpdir(), 'patchpaw-scheduler-child-'));
   const remote = legacyStateGithub();
+  const usePg = hasConfiguredDatabaseUrl();
   const service = startOutboundScheduler({ root, appId: 1, privateKey: '', appSlug: 'patchpawwww',
-    snapshotRoot: join(root, 'snapshots'), wakeTransport: 'unix' }, 5, remote.github);
+    snapshotRoot: join(root, 'snapshots'), wakeTransport: 'unix' }, usePg ? 5 : 60_000, remote.github);
   try {
     await service.ready;
-    const moduleUrl = new URL('../src/runner/outbound.ts', import.meta.url).href;
-    const source = `import { enqueueCommentDelivery } from ${JSON.stringify(moduleUrl)};
-      await enqueueCommentDelivery({ root: ${JSON.stringify(root)}, repo: 'owner/repo', prNumber: 7,
-        purpose: 'conversation_reply', semanticKey: 'child-wake', body: 'child wake', mentions: ['owner'], botLogin: 'patchpawwww[bot]' });`;
-    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source],
-      { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
-    const output = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-      let stderr = '';
-      child.stderr.on('data', chunk => { stderr += String(chunk); });
-      child.once('error', reject);
-      child.once('close', code => resolve({ code, stderr }));
-    });
-    assert.equal(output.code, 0, output.stderr);
+    if (usePg) {
+      const moduleUrl = new URL('../src/runner/outbound.ts', import.meta.url).href;
+      const source = `import { enqueueCommentDelivery } from ${JSON.stringify(moduleUrl)};
+        await enqueueCommentDelivery({ root: ${JSON.stringify(root)}, repo: 'owner/repo', prNumber: 7,
+          purpose: 'conversation_reply', semanticKey: 'child-wake', body: 'child wake', mentions: ['owner'], botLogin: 'patchpawwww[bot]' });`;
+      const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source],
+        { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const output = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+        let stderr = '';
+        child.stderr.on('data', chunk => { stderr += String(chunk); });
+        child.once('error', reject);
+        child.once('close', code => resolve({ code, stderr }));
+      });
+      assert.equal(output.code, 0, output.stderr);
+    } else {
+      // Zero-infra test mode isolates InMemoryCommunicationStore per process: seed the row
+      // directly in the parent store (without waking) and verify the child wakes the Unix socket.
+      const store = await openCommunicationStore(root);
+      try {
+        const nowIso = new Date().toISOString();
+        const deliveryId = '11111111-1111-4111-8111-111111111111';
+        const marker = `<!-- patchpaw:delivery=${deliveryId} -->`;
+        await store.enqueueOutbound({
+          version: 1,
+          delivery_id: deliveryId,
+          semantic_key: 'child-wake',
+          repo: 'owner/repo',
+          pr_number: 7,
+          kind: 'comment',
+          purpose: 'conversation_reply',
+          created_at: nowIso,
+          status: 'pending',
+          payload: { body: `@owner\n\nchild wake\n\n${marker}`, mentions: ['owner'], bot_login: 'patchpawwww[bot]' },
+          marker,
+          source: {},
+          attempt_count: 0,
+          last_attempt_at: null,
+          next_attempt_at: nowIso,
+          sending_until_at: null,
+          last_error: null,
+          receipt: null,
+          lifecycle_status: 'finalized',
+          finalized_at: nowIso,
+          finalization_attempt_count: 0,
+          finalization_last_error: null,
+          next_finalization_at: null,
+        });
+      } finally {
+        await closeCommunicationStore(store);
+      }
+      const wakeUrl = new URL('../src/runner/communication-wake.ts', import.meta.url).href;
+      const source = `import assert from 'node:assert/strict';
+        import { wakeCommunicationScheduler } from ${JSON.stringify(wakeUrl)};
+        assert.equal(await wakeCommunicationScheduler(${JSON.stringify(root)}), true);`;
+      const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source],
+        { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const output = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+        let stderr = '';
+        child.stderr.on('data', chunk => { stderr += String(chunk); });
+        child.once('error', reject);
+        child.once('close', code => resolve({ code, stderr }));
+      });
+      assert.equal(output.code, 0, output.stderr);
+    }
     await waitUntil(async () => (await listOutbound(root))[0]?.item.status === 'delivered');
     assert.equal(remote.comments.length, 1);
   } finally {

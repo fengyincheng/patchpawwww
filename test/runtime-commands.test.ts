@@ -108,7 +108,7 @@ test('runtime prompt rendering stays on the immutable snapshot after control-pla
 
 test('runner executes a configured repair command with its snapshot model and Prompt stack', async t => {
   const f = await prFixture(t, false);
-  await bootstrapControlPlane({ root: f.root, env: { ZAI_MODEL: 'glm-runtime-command-test', ZAI_BASE_URL: 'https://model.fixture/v1' }, repositories: [{ fullName: 'owner/lab' }] });
+  const report = await bootstrapControlPlane({ root: f.root, env: { ZAI_MODEL: 'glm-runtime-command-test', ZAI_BASE_URL: 'https://model.fixture/v1' }, repositories: [{ fullName: 'owner/lab' }] });
   const db = await openControlPlaneDb(f.root);
   try {
     const repository = (await getRepositoryByName(db, 'owner/lab'))!;
@@ -126,7 +126,7 @@ test('runner executes a configured repair command with its snapshot model and Pr
       displayName: 'Fix it',
       executionType: 'repair',
       permission: 'read_write',
-      providerModelId: (await getCommandByName(db, repository.id, '/ci'))!.providerModelId,
+      providerModelId: report.model.id,
       promptBindings: [
         { assetId: repairPrompt.id, position: 1, enabled: true, bindingKind: 'main' },
         { assetId: shared.id, position: 2, enabled: true, bindingKind: 'common' },
@@ -151,7 +151,7 @@ test('runner executes a configured repair command with its snapshot model and Pr
 
 test('runner executes a custom command from only its selected Prompt stack and publishes natural language', async t => {
   const f = await prFixture(t, false);
-  await bootstrapControlPlane({ root: f.root, env: { ZAI_MODEL: 'glm-runtime-command-test', ZAI_BASE_URL: 'https://model.fixture/v1' }, repositories: [{ fullName: 'owner/lab' }] });
+  const report = await bootstrapControlPlane({ root: f.root, env: { ZAI_MODEL: 'glm-runtime-command-test', ZAI_BASE_URL: 'https://model.fixture/v1' }, repositories: [{ fullName: 'owner/lab' }] });
   const db = await openControlPlaneDb(f.root);
   try {
     const repository = (await getRepositoryByName(db, 'owner/lab'))!;

@@ -2034,3 +2034,174 @@ textarea.input, .textarea { min-height: 82px; resize: vertical; }
   color: var(--danger);
   font-size: var(--text-sm);
 }
+
+/* =========================================================
+   Repository Permissions, Memory & Provider Embedding UI
+   ========================================================= */
+.perm-policy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.perm-policy-label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.perm-policy-key {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.perm-tier-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.perm-tier-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 3px solid var(--hairline-strong);
+}
+.perm-tier-card.tone-sage { border-top-color: var(--sage); }
+.perm-tier-card.tone-ochre { border-top-color: var(--ochre); }
+.perm-tier-card.tone-slate { border-top-color: var(--slate); }
+.perm-tier-card.tone-danger { border-top-color: var(--danger); }
+.perm-tier-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.perm-tier-count {
+  font-size: var(--text-h2);
+  font-weight: 600;
+  color: var(--ink);
+}
+.perm-tier-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.perm-search-input {
+  width: 220px;
+  min-height: 34px;
+  padding: 6px 10px;
+  font-size: var(--text-sm);
+}
+.perm-user-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.perm-uid {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+}
+.perm-tier-select {
+  min-width: 190px;
+  font-weight: 500;
+}
+.perm-tier-select.tone-sage { border-color: var(--sage-border); background: var(--sage-soft); color: var(--sage-ink); }
+.perm-tier-select.tone-ochre { border-color: var(--ochre-border); background: var(--ochre-soft); color: var(--ochre-ink); }
+.perm-tier-select.tone-slate { border-color: var(--slate-border); background: var(--slate-soft); color: var(--slate-ink); }
+.perm-tier-select.tone-danger { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger); }
+.perm-cap-cell {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  max-width: 340px;
+}
+.perm-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perm-tier-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.perm-tier-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-warm);
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+.perm-tier-option.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.perm-tier-option input[type="radio"] {
+  margin-top: 4px;
+}
+.perm-tier-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.perm-tier-option-body small {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.mem-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mem-search-input {
+  width: min(340px, 100%);
+  min-height: 36px;
+  padding: 6px 11px;
+  font-size: var(--text-sm);
+}
+.mem-provenance-bar {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 12px;
+  padding-bottom: 12px;
+  background: var(--surface-warm);
+}
+.mem-content-area {
+  min-height: 220px;
+}
+
+.embedding-config-box {
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline);
+  background: var(--surface-warm);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+@media (max-width: 1080px) {
+  .perm-tier-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .perm-tier-grid {
+    grid-template-columns: 1fr;
+  }
+  .perm-search-input,
+  .mem-search-input {
+    width: 100%;
+  }
+}
