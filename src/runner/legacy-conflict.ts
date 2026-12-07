@@ -4,7 +4,7 @@ import { captureConflictWorkspaceEvidence, compareConflictWorkspaceEvidence, par
 import { readArtifact } from './review-lifecycle.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import type { ChangeRequestSnapshot, ScmAdapter } from '../scm/types.ts';
-import { getCommand, snapshotSha256, validateCommandSnapshot } from '../control-plane/index.ts';
+import { getCommand, getRepositoryByName, resolveGithubActorTier, snapshotSha256, validateCommandSnapshot } from '../control-plane/index.ts';
 import type { CommandSnapshot } from '../control-plane/snapshots.ts';
 import type { ControlPlaneDb } from '../control-plane/db.ts';
 import type { HumanReply } from './human-reply.ts';
@@ -101,8 +101,21 @@ export async function prepareConflictApproval(input: {
   const { root, statePath, repo, prNumber, runId, botLogin, trace, state, changeRequest, scm, projectId, currentBase, retained, current, reply, recovery, controlPlane } = input;
   try {
     if (!['open', 'opened'].includes(changeRequest.state)) rejectApproval('pr_closed', 'Change request 已关闭；迟到的 /approval 不会复活已退休的本地 generation。');
-    if (reply && (!reply.source_event_id || (!reply.author_association && !reply.author_id))) rejectApproval('approval_event_invalid', 'Approval 必须来自已验证的 SCM webhook，并带有 source event 与 actor provenance；不会把本地缺失 provenance 的评论当作授权。');
-    if (reply && !qualifiedApprovalActor(reply, botLogin)) rejectApproval('unauthorized_actor', '该 /approval 评论者没有 OWNER、MEMBER 或 COLLABORATOR 审批资格。');
+    if (reply && !reply.source_event_id) rejectApproval('approval_event_invalid', 'Approval 必须来自已验证的 SCM webhook，并带有 source event 与 actor provenance；不会把本地缺失 provenance 的评论当作授权。');
+    if (reply && !qualifiedApprovalActor(reply, botLogin)) rejectApproval('unauthorized_actor', 'Bot 不能审批自己的 Conflict Proposal。');
+    if (reply && reply.platform !== 'gitlab' && scm.kind !== 'gitlab') {
+      if (!reply.author_id || !reply.author_id.trim()) {
+        rejectApproval('approval_event_invalid', 'GitHub Approval 评论缺少 author_id（comment.user.id），拒绝审批。');
+      }
+      const repository = await getRepositoryByName(controlPlane, repo);
+      if (!repository) {
+        rejectApproval('unauthorized_actor', '当前仓库未在控制平面注册，拒绝执行 /approval。');
+      }
+      const resolved = await resolveGithubActorTier(controlPlane, repository.id, reply.author_id);
+      if (resolved.tier !== 'lv2') {
+        rejectApproval('unauthorized_actor', `当前用户权限层级 (${resolved.tier}) 无权执行 /approval；仅白名单 lv2 用户可审批。`);
+      }
+    }
     if (reply?.author_id && reply.repository_path && reply.project_id && reply.source_event_id) {
       const authorization = await scm.verifyInboundComment({ platform: scm.kind, connectionId: scm.connection.id,
         projectId, storageKey: repo,

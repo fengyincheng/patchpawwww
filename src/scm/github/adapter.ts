@@ -103,23 +103,38 @@ export class GitHubAdapter implements ScmAdapter {
 
   async verifyInboundComment(comment: InboundScmComment): Promise<ActorAuthorization> {
     const { owner, repo } = repositoryParts(comment.repositoryPath);
-    const [{ data: remoteComment }, { data: permission }, { data: user }] = await Promise.all([
-      this.client.rest.issues.getComment({ owner, repo, comment_id: comment.remoteId }),
-      this.client.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: comment.authorLogin }),
-      this.client.rest.users.getByUsername({ username: comment.authorLogin }),
-    ]);
+    if (!comment.authorId || !comment.authorId.trim()) {
+      throw remoteError('GitHub comment is missing authorId', 403);
+    }
+    const { data: remoteComment } = await this.client.rest.issues.getComment({ owner, repo, comment_id: comment.remoteId });
     if (String(remoteComment.id) !== String(comment.remoteId)
         || String(remoteComment.body ?? '') !== comment.body
         || String(remoteComment.user?.id ?? '') !== comment.authorId) {
       throw remoteError('GitHub comment identity mismatch');
     }
-    const level = permissionLevel(permission.permission);
-    const activeHuman = user.type !== 'Bot';
-    const isSelf = this.botUserId !== undefined && this.botUserId === String(user.id);
-    const can = level !== null && level >= accessLevel.push && activeHuman && !isSelf;
+    const remoteUserLogin = String(remoteComment.user?.login ?? comment.authorLogin);
+    const remoteUserType = String(remoteComment.user?.type ?? 'User');
+    const activeHuman = remoteUserType !== 'Bot'
+      && !remoteUserLogin.toLowerCase().endsWith('[bot]')
+      && remoteUserLogin.toLowerCase() !== this.botLogin.toLowerCase();
+    const isSelf = this.botUserId !== undefined && this.botUserId === String(remoteComment.user?.id ?? '');
+    let level: number | null = null;
+    if (this.client.rest.repos?.getCollaboratorPermissionLevel) {
+      try {
+        const { data: permission } = await this.client.rest.repos.getCollaboratorPermissionLevel({
+          owner,
+          repo,
+          username: remoteUserLogin,
+        });
+        level = permissionLevel(permission.permission);
+      } catch {
+        level = null;
+      }
+    }
+    const can = activeHuman && !isSelf;
     return {
       platform: 'github', actorId: comment.authorId, checkedAt: new Date().toISOString(),
-      accessLevel: level, source: 'github_comment_and_collaborator_permission',
+      accessLevel: level, source: 'github_comment_identity',
       canExecute: can, canApprove: can,
     };
   }

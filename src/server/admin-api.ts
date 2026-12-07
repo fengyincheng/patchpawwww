@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
@@ -70,8 +69,32 @@ import {
   listScmConnections,
   updateScmConnection,
   type ScmConnectionInput,
+  ACTOR_PERMISSION_TIERS,
+  type ActorPermissionTier,
+  type GlobalAccessPolicy,
+  type GlobalActorPermission,
+  type RepositoryAccessPolicy,
+  type RepositoryActorPermission,
+  getGlobalAccessPolicy,
+  upsertGlobalAccessPolicy,
+  listGlobalActorPermissions,
+  createGlobalActorPermission,
+  updateGlobalActorPermission,
+  deleteGlobalActorPermission,
+  getRepositoryAccessPolicy,
+  upsertRepositoryAccessPolicy,
+  listRepositoryActorPermissions,
+  createRepositoryActorPermission,
+  updateRepositoryActorPermission,
+  deleteRepositoryActorPermission,
+  type MemoryItemRecord,
+  repoMemoryScopeKey,
+  listMemoryItems,
+  createManualMemoryItem,
+  updateMemoryItem,
+  deleteMemoryItem,
 } from '../control-plane/index.ts';
-import { closeCommunicationStore, communicationDbPath, openCommunicationStore } from '../runner/communication-store.ts';
+import { closeCommunicationStore, openCommunicationStore } from '../runner/communication-store.ts';
 import type { AutomationTriggerRecord, AutomationTriggerStatus } from '../runner/communication-types.ts';
 import { normalizeRepositoryName } from '../control-plane/common.ts';
 import { builtinPromptBySlug } from '../control-plane/builtin-prompts.ts';
@@ -189,11 +212,67 @@ export interface AdminProviderDto {
   credential_ref: string | null;
   credential_configured: boolean;
   request_options: Record<string, string | number | boolean>;
+  embedding_enabled: boolean;
+  embedding_model: string | null;
+  embedding_dimension: number | null;
+  embedding_base_url: string | null;
   enabled: boolean;
   revision: number;
   created_at: string;
   updated_at: string;
   models?: AdminModelDto[];
+}
+
+export interface AdminGlobalAccessPolicyDto {
+  allow_stranger_lv0: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminGlobalActorPermissionDto {
+  id: string;
+  github_user_id: string;
+  login_cached: string | null;
+  tier: ActorPermissionTier;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminRepoAccessPolicyDto {
+  repository_id: string;
+  inherit_global: boolean;
+  allow_stranger_lv0: boolean;
+  effective_allow_stranger_lv0: boolean;
+  global_allow_stranger_lv0: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminActorPermissionDto {
+  id: string;
+  repository_id: string;
+  github_user_id: string;
+  login_cached: string | null;
+  tier: ActorPermissionTier;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminRepoMemoryDto {
+  id: string;
+  repository_id: string;
+  scope_type: 'repo';
+  scope_key: string;
+  fact_key: string;
+  kind: string;
+  authority_tier: MemoryItemRecord['authorityTier'];
+  source_actor_id: string | null;
+  source_run_id: string | null;
+  content: string;
+  keywords: string[];
+  status: MemoryItemRecord['status'];
+  created_at: string;
+  updated_at: string;
 }
 
 export interface AdminCommandDto {
@@ -317,9 +396,41 @@ const copySchema = z.object({ replace: z.boolean().optional(), expected_reposito
 const providerCreateSchema = z.object({
   type: z.enum(['zhipu', 'deepseek', 'openrouter', 'kimi', 'qwen']), display_name: z.string().max(200),
   base_url: z.string().min(1).max(2048), credential_ref: z.string().regex(/^env:[A-Z_][A-Z0-9_]*$/).nullable().optional(),
-  request_options: requestOptionsSchema.optional(), enabled: z.boolean().optional(),
+  request_options: requestOptionsSchema.optional(),
+  embedding_enabled: z.boolean().optional(),
+  embedding_model: z.string().trim().max(512).nullable().optional(),
+  embedding_dimension: z.number().int().positive().max(65536).nullable().optional(),
+  embedding_base_url: z.string().trim().max(2048).nullable().optional(),
+  enabled: z.boolean().optional(),
 }).strict();
 const providerPatchSchema = providerCreateSchema.partial().extend({ expected_revision: revisionSchema.optional() }).strict();
+const globalAccessPolicySchema = z.object({ allow_stranger_lv0: z.boolean() }).strict();
+const accessPolicySchema = z.object({
+  inherit_global: z.boolean().optional(),
+  allow_stranger_lv0: z.boolean().optional(),
+}).strict().refine(value => value.inherit_global !== undefined || value.allow_stranger_lv0 !== undefined, {
+  message: 'Either inherit_global or allow_stranger_lv0 is required.',
+});
+const actorPermissionTierSchema = z.enum(ACTOR_PERMISSION_TIERS);
+const actorPermissionCreateSchema = z.object({
+  github_user_id: z.string().trim().min(1).max(128),
+  login_cached: z.string().trim().max(256).nullable().optional(),
+  tier: actorPermissionTierSchema,
+}).strict();
+const actorPermissionPatchSchema = actorPermissionCreateSchema.partial().strict();
+const repoMemoryCreateSchema = z.object({
+  fact_key: z.string().trim().min(1).max(256).optional(),
+  kind: z.string().trim().min(1).max(64).optional(),
+  content: z.string().trim().min(1).max(MAX_ASSET_CONTENT_BYTES),
+  keywords: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+}).strict();
+const repoMemoryPatchSchema = z.object({
+  fact_key: z.string().trim().min(1).max(256).optional(),
+  kind: z.string().trim().min(1).max(64).optional(),
+  content: z.string().trim().min(1).max(MAX_ASSET_CONTENT_BYTES).optional(),
+  keywords: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+  status: z.enum(['active', 'deleted']).optional(),
+}).strict();
 const modelCreateSchema = z.object({ model_identifier: z.string().min(1).max(512), display_name: z.string().max(200).optional(), enabled: z.boolean().optional() }).strict();
 const modelPatchSchema = modelCreateSchema.partial().extend({ expected_revision: revisionSchema.optional() }).strict();
 const credentialSchema = z.object({ credential: z.string().min(1).max(16 * 1024), expected_revision: revisionSchema.optional() }).strict();
@@ -661,8 +772,77 @@ async function providerDto(provider: Provider, root: string, models?: ProviderMo
   const { SecretStore } = await import('../control-plane/secrets.ts');
   const credentialConfigured = await new SecretStore(root).isConfigured(provider.credentialRef);
   return { id: provider.id, type: provider.type, display_name: provider.displayName, base_url: provider.baseUrl, credential_ref: provider.credentialRef,
-    credential_configured: credentialConfigured, request_options: safeRequestOptions(provider.requestOptions), enabled: provider.enabled, revision: provider.revision,
+    credential_configured: credentialConfigured, request_options: safeRequestOptions(provider.requestOptions),
+    embedding_enabled: provider.embeddingEnabled, embedding_model: provider.embeddingModel,
+    embedding_dimension: provider.embeddingDimension, embedding_base_url: provider.embeddingBaseUrl,
+    enabled: provider.enabled, revision: provider.revision,
     created_at: provider.createdAt, updated_at: provider.updatedAt, ...(models ? { models: models.map(modelDto) } : {}) };
+}
+
+function globalAccessPolicyDto(policy: GlobalAccessPolicy): AdminGlobalAccessPolicyDto {
+  return {
+    allow_stranger_lv0: policy.allowStrangerLv0,
+    created_at: policy.createdAt,
+    updated_at: policy.updatedAt,
+  };
+}
+
+function globalActorPermissionDto(permission: GlobalActorPermission): AdminGlobalActorPermissionDto {
+  return {
+    id: permission.id,
+    github_user_id: permission.githubUserId,
+    login_cached: permission.loginCached,
+    tier: permission.tier,
+    created_at: permission.createdAt,
+    updated_at: permission.updatedAt,
+  };
+}
+
+function accessPolicyDto(policy: RepositoryAccessPolicy): AdminRepoAccessPolicyDto {
+  return {
+    repository_id: policy.repositoryId,
+    inherit_global: policy.inheritGlobal,
+    allow_stranger_lv0: policy.allowStrangerLv0,
+    effective_allow_stranger_lv0: policy.effectiveAllowStrangerLv0,
+    global_allow_stranger_lv0: policy.globalAllowStrangerLv0,
+    created_at: policy.createdAt,
+    updated_at: policy.updatedAt,
+  };
+}
+
+function actorPermissionDto(permission: RepositoryActorPermission): AdminActorPermissionDto {
+  return {
+    id: permission.id,
+    repository_id: permission.repositoryId,
+    github_user_id: permission.githubUserId,
+    login_cached: permission.loginCached,
+    tier: permission.tier,
+    created_at: permission.createdAt,
+    updated_at: permission.updatedAt,
+  };
+}
+
+function repoMemoryDto(repositoryId: string, item: MemoryItemRecord): AdminRepoMemoryDto {
+  return {
+    id: item.id,
+    repository_id: repositoryId,
+    scope_type: 'repo',
+    scope_key: item.scopeKey,
+    fact_key: item.factKey,
+    kind: item.kind,
+    authority_tier: item.authorityTier,
+    source_actor_id: item.sourceActorId,
+    source_run_id: item.sourceRunId,
+    content: item.content,
+    keywords: item.keywords,
+    status: item.status,
+    created_at: item.createdAt,
+    updated_at: item.updatedAt,
+  };
+}
+
+function repositoryMemoryScopeKey(repository: Repository): string {
+  return repoMemoryScopeKey(repository.scmKind === 'gitlab' ? repository.storageKey : repository.fullNameNormalized);
 }
 
 async function effectiveDto(db: ControlPlaneDb, resolved: Awaited<ReturnType<typeof resolveEffectiveConfiguration>>): Promise<AdminEffectiveDto> {
@@ -1023,7 +1203,12 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
   app.post('/api/admin/providers', { preHandler: guarded(true) }, withRoute(async request => {
     const body = parseBody(request, providerCreateSchema);
     const input: ProviderInput = { type: body.type, displayName: body.display_name, baseUrl: body.base_url, credentialRef: body.credential_ref,
-      requestOptions: body.request_options, enabled: body.enabled };
+      requestOptions: body.request_options,
+      embeddingEnabled: body.embedding_enabled,
+      embeddingModel: body.embedding_model,
+      embeddingDimension: body.embedding_dimension,
+      embeddingBaseUrl: body.embedding_base_url,
+      enabled: body.enabled };
     return providerDto(await createProvider(await db(), input), config.root);
   }));
   app.get('/api/admin/providers/:id', { preHandler: guarded() }, withRoute(async request => {
@@ -1035,9 +1220,18 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
     const id = String((request.params as Record<string, string>).id);
     const body = parseBody(request, providerPatchSchema);
     const { expected_revision, ...patch } = body;
-    const providerPatch: Partial<Pick<ProviderInput, 'type' | 'displayName' | 'baseUrl' | 'credentialRef' | 'requestOptions' | 'enabled'>> = { ...(patch.type ? { type: patch.type } : {}), ...(patch.display_name !== undefined ? { displayName: patch.display_name } : {}),
-      ...(patch.base_url !== undefined ? { baseUrl: patch.base_url } : {}), ...(patch.credential_ref !== undefined ? { credentialRef: patch.credential_ref } : {}),
-      ...(patch.request_options !== undefined ? { requestOptions: patch.request_options } : {}), ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}) };
+    const providerPatch: Partial<Pick<ProviderInput, 'type' | 'displayName' | 'baseUrl' | 'credentialRef' | 'requestOptions' | 'embeddingEnabled' | 'embeddingModel' | 'embeddingDimension' | 'embeddingBaseUrl' | 'enabled'>> = {
+      ...(patch.type ? { type: patch.type } : {}),
+      ...(patch.display_name !== undefined ? { displayName: patch.display_name } : {}),
+      ...(patch.base_url !== undefined ? { baseUrl: patch.base_url } : {}),
+      ...(patch.credential_ref !== undefined ? { credentialRef: patch.credential_ref } : {}),
+      ...(patch.request_options !== undefined ? { requestOptions: patch.request_options } : {}),
+      ...(patch.embedding_enabled !== undefined ? { embeddingEnabled: patch.embedding_enabled } : {}),
+      ...(patch.embedding_model !== undefined ? { embeddingModel: patch.embedding_model } : {}),
+      ...(patch.embedding_dimension !== undefined ? { embeddingDimension: patch.embedding_dimension } : {}),
+      ...(patch.embedding_base_url !== undefined ? { embeddingBaseUrl: patch.embedding_base_url } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    };
     return providerDto(await updateProvider(await db(), id, providerPatch, { expectedRevision: expectedRevision(request, { expected_revision }) }), config.root);
   }));
   app.delete('/api/admin/providers/:id', { preHandler: guarded(true) }, withRoute(async request => {
@@ -1226,6 +1420,175 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
     await deleteWorkflowRule(store, rule.id, { expectedRevision: expectedRevision(request) });
     return { deleted: true, id: rule.id };
   }));
+  app.get('/api/admin/global-access-policy', { preHandler: guarded() }, withRoute(async () => {
+    const store = await db();
+    return globalAccessPolicyDto(await getGlobalAccessPolicy(store));
+  }));
+  app.put('/api/admin/global-access-policy', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const body = parseBody(request, globalAccessPolicySchema);
+    return globalAccessPolicyDto(await upsertGlobalAccessPolicy(store, { allowStrangerLv0: body.allow_stranger_lv0 }));
+  }));
+  app.patch('/api/admin/global-access-policy', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const body = parseBody(request, globalAccessPolicySchema);
+    return globalAccessPolicyDto(await upsertGlobalAccessPolicy(store, { allowStrangerLv0: body.allow_stranger_lv0 }));
+  }));
+
+  app.get('/api/admin/global-actor-permissions', { preHandler: guarded() }, withRoute(async () => {
+    const store = await db();
+    return (await listGlobalActorPermissions(store)).map(globalActorPermissionDto);
+  }));
+  app.post('/api/admin/global-actor-permissions', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const body = parseBody(request, actorPermissionCreateSchema);
+    const created = await createGlobalActorPermission(store, {
+      githubUserId: body.github_user_id,
+      loginCached: body.login_cached,
+      tier: body.tier,
+    });
+    return globalActorPermissionDto(created);
+  }));
+  app.patch('/api/admin/global-actor-permissions/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const id = String((request.params as Record<string, string>).id);
+    const body = parseBody(request, actorPermissionPatchSchema);
+    const updated = await updateGlobalActorPermission(store, id, {
+      ...(body.github_user_id !== undefined ? { githubUserId: body.github_user_id } : {}),
+      ...(body.login_cached !== undefined ? { loginCached: body.login_cached } : {}),
+      ...(body.tier !== undefined ? { tier: body.tier } : {}),
+    });
+    return globalActorPermissionDto(updated);
+  }));
+  app.delete('/api/admin/global-actor-permissions/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const id = String((request.params as Record<string, string>).id);
+    await deleteGlobalActorPermission(store, id);
+    return { deleted: true, id };
+  }));
+
+  app.get('/api/admin/repositories/:repo/access-policy', { preHandler: guarded() }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    return accessPolicyDto(await getRepositoryAccessPolicy(store, repository.id));
+  }));
+  app.put('/api/admin/repositories/:repo/access-policy', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const body = parseBody(request, accessPolicySchema);
+    return accessPolicyDto(await upsertRepositoryAccessPolicy(store, repository.id, {
+      ...(body.inherit_global !== undefined ? { inheritGlobal: body.inherit_global } : {}),
+      ...(body.allow_stranger_lv0 !== undefined ? { allowStrangerLv0: body.allow_stranger_lv0 } : {}),
+    }));
+  }));
+  app.patch('/api/admin/repositories/:repo/access-policy', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const body = parseBody(request, accessPolicySchema);
+    return accessPolicyDto(await upsertRepositoryAccessPolicy(store, repository.id, {
+      ...(body.inherit_global !== undefined ? { inheritGlobal: body.inherit_global } : {}),
+      ...(body.allow_stranger_lv0 !== undefined ? { allowStrangerLv0: body.allow_stranger_lv0 } : {}),
+    }));
+  }));
+
+  app.get('/api/admin/repositories/:repo/actor-permissions', { preHandler: guarded() }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    return (await listRepositoryActorPermissions(store, repository.id)).map(actorPermissionDto);
+  }));
+  app.post('/api/admin/repositories/:repo/actor-permissions', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const body = parseBody(request, actorPermissionCreateSchema);
+    const created = await createRepositoryActorPermission(store, repository.id, {
+      githubUserId: body.github_user_id,
+      loginCached: body.login_cached,
+      tier: body.tier,
+    });
+    return actorPermissionDto(created);
+  }));
+  app.patch('/api/admin/repositories/:repo/actor-permissions/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const id = String((request.params as Record<string, string>).id);
+    const body = parseBody(request, actorPermissionPatchSchema);
+    const updated = await updateRepositoryActorPermission(store, repository.id, id, {
+      ...(body.github_user_id !== undefined ? { githubUserId: body.github_user_id } : {}),
+      ...(body.login_cached !== undefined ? { loginCached: body.login_cached } : {}),
+      ...(body.tier !== undefined ? { tier: body.tier } : {}),
+    });
+    return actorPermissionDto(updated);
+  }));
+  app.delete('/api/admin/repositories/:repo/actor-permissions/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const id = String((request.params as Record<string, string>).id);
+    await deleteRepositoryActorPermission(store, repository.id, id);
+    return { deleted: true, id };
+  }));
+
+  app.get('/api/admin/repositories/:repo/memories', { preHandler: guarded() }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const rawStatus = queryValue(request, 'status') ?? 'active';
+    if (!['active', 'deleted', 'all'].includes(rawStatus)) {
+      throw new AdminApiError('invalid_payload', `Unsupported memory status filter: ${rawStatus}`, 422, 'status');
+    }
+    const scopeKey = repositoryMemoryScopeKey(repository);
+    const items = await listMemoryItems(store, {
+      scopeType: 'repo',
+      scopeKey,
+      status: rawStatus as 'active' | 'deleted' | 'all',
+    });
+    return items.map(item => repoMemoryDto(repository.id, item));
+  }));
+  app.post('/api/admin/repositories/:repo/memories', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const body = parseBody(request, repoMemoryCreateSchema);
+    const scopeKey = repositoryMemoryScopeKey(repository);
+    const created = await createManualMemoryItem(store, {
+      scopeType: 'repo',
+      scopeKey,
+      factKey: body.fact_key,
+      kind: body.kind,
+      content: body.content,
+      keywords: body.keywords,
+    });
+    return repoMemoryDto(repository.id, created);
+  }));
+  app.patch('/api/admin/repositories/:repo/memories/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const id = String((request.params as Record<string, string>).id);
+    const body = parseBody(request, repoMemoryPatchSchema);
+    const scopeKey = repositoryMemoryScopeKey(repository);
+    const updated = await updateMemoryItem(
+      store,
+      id,
+      {
+        ...(body.fact_key !== undefined ? { factKey: body.fact_key } : {}),
+        ...(body.kind !== undefined ? { kind: body.kind } : {}),
+        ...(body.content !== undefined ? { content: body.content } : {}),
+        ...(body.keywords !== undefined ? { keywords: body.keywords } : {}),
+        ...(body.status !== undefined ? { status: body.status } : {}),
+      },
+      { scopeType: 'repo', scopeKey },
+    );
+    return repoMemoryDto(repository.id, updated);
+  }));
+  app.delete('/api/admin/repositories/:repo/memories/:id', { preHandler: guarded(true) }, withRoute(async request => {
+    const store = await db();
+    const repository = await repositoryFor(store, request);
+    const id = String((request.params as Record<string, string>).id);
+    const scopeKey = repositoryMemoryScopeKey(repository);
+    await deleteMemoryItem(store, id, {
+      hard: true,
+      expectedScope: { scopeType: 'repo', scopeKey },
+    });
+    return { deleted: true, id };
+  }));
+
   app.get('/api/admin/workflows', { preHandler: guarded() }, withRoute(async () => {
     const store = await db();
     const repositories = await listRepositories(store);
@@ -1250,7 +1613,6 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
     };
   }));
   app.get('/api/admin/workflows/triggers', { preHandler: guarded() }, withRoute(async request => {
-    if (!existsSync(communicationDbPath(config.root))) return [];
     const repo = queryValue(request, 'repo');
     const repositoryId = queryValue(request, 'repository_id');
     const ruleId = queryValue(request, 'rule_id');

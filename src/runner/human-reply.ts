@@ -1,3 +1,5 @@
+export type GitHubActorTier = 'blocked' | 'lv0' | 'lv1' | 'lv2';
+
 /**
  * Normalized inbound human reply persisted by the runner inbox.
  *
@@ -21,4 +23,5 @@ export interface HumanReply {
   project_id?: string;
   author_id?: string;
   repository_path?: string;
+  actor_tier?: GitHubActorTier;
 }

@@ -40,7 +40,8 @@ import { enqueueAndDeliverComment, OutboundPending, safeError } from './outbound
 import { hasQueuedAutomationTriggersForPr, hasRunnableWork } from './runnable.ts';
 import { closeCommunicationStore, openCommunicationStore } from './communication-store.ts';
 import type { AutomationTriggerRecord } from './communication-types.ts';
-import { bootstrapControlPlane, getCommand, getRepositoryByName, getRepositoryByStorageKey, openControlPlaneDb } from '../control-plane/index.ts';
+import * as controlPlaneModule from '../control-plane/index.ts';
+const { bootstrapControlPlane, getCommand, getProvider, getRepositoryByName, getRepositoryByStorageKey, openControlPlaneDb } = controlPlaneModule;
 import type { ControlPlaneDb } from '../control-plane/db.ts';
 import type { RuntimeExecution } from '../harness/runtime.ts';
 import { classifyRunFailure, terminalStatusForFailure } from './failures.ts';
@@ -390,13 +391,38 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     // A claimed Approval is an ordered PR-local job. Do not consume a later human comment while
     // recovering it; the later comment remains in the inbox for the next generation.
     const recoveryEntry = approvalRecovery || genericApprovalRecovery;
+    const ensureControlPlane = async () => {
+      if (!controlPlane) {
+        controlPlane = await openControlPlaneDb(config.root);
+        ownsControlPlane = true;
+      }
+      return controlPlane;
+    };
+    const resolveActorTierById = async (authorId?: string | null, existingTier?: string | null): Promise<string | undefined> => {
+      if (existingTier && ['blocked', 'lv0', 'lv1', 'lv2'].includes(existingTier)) return existingTier;
+      if (!authorId || repo.startsWith('gitlab:')) return undefined;
+      try {
+        const resolver = (controlPlaneModule as {
+          resolveGithubActorTierByRepoName?: (db: ControlPlaneDb, repoFullName: string, githubUserId: string) => Promise<{ tier: string }>;
+        }).resolveGithubActorTierByRepoName;
+        if (!resolver) return undefined;
+        const db = await ensureControlPlane();
+        const resolved = await resolver(db, repo, authorId);
+        return resolved.tier;
+      } catch {
+        return undefined;
+      }
+    };
+    const feedbackOptions = {
+      resolveActorTier: (reply: HumanReply) => resolveActorTierById(reply.author_id, (reply as { actor_tier?: string }).actor_tier),
+    };
     const replies = lockMode === 'shared'
       ? (claim.claimedComment
-        ? await humanFeedbackForClaimedComment(path, runsRoot, claim.claimedComment, priorState, baselineHandledIds)
+        ? await (humanFeedbackForClaimedComment as (...args: unknown[]) => ReturnType<typeof humanFeedbackForClaimedComment>)(path, runsRoot, claim.claimedComment, priorState, baselineHandledIds, feedbackOptions)
         : { handledIds: baselineHandledIds, context: undefined })
       : recoveryEntry
         ? { handledIds: (await readState(path))?.handled_comment_ids ?? [], context: undefined }
-        : await humanFeedback(path, runsRoot, true);
+        : await (humanFeedback as (...args: unknown[]) => ReturnType<typeof humanFeedback>)(path, runsRoot, true, feedbackOptions);
     feedback = replies.context; state.handled_comment_ids = replies.handledIds;
     if (lockMode === 'shared') {
       automationTrigger = claim.claimedTrigger;
@@ -418,9 +444,13 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     // The approval record must win the crash race: once that record is durable, prepare below
     // retires the source comment atomically with the claimed state; before then it remains wakeable.
     const newCommentIds = new Set(feedback?.new_comment_ids ?? []);
-    const pendingApprovalComment = feedback?.comments.find(comment => newCommentIds.has(comment.comment_id) && isApprovalComment(comment.body));
+    const rawComments = ('rawComments' in replies && Array.isArray(replies.rawComments) ? replies.rawComments : feedback?.comments) ?? [];
+    const pendingApprovalComment = rawComments.find(comment => newCommentIds.has(comment.comment_id) && isApprovalComment(comment.body));
     if (pendingApprovalComment) state.handled_comment_ids = priorHandledCommentIds.filter((id: number) => id !== pendingApprovalComment.comment_id);
-    const triggeringComment = feedback?.comments.find(comment => newCommentIds.has(comment.comment_id));
+    const triggeringComment = rawComments.find(comment => newCommentIds.has(comment.comment_id));
+    const framedTriggeringComment = triggeringComment
+      ? feedback?.comments.find(comment => comment.comment_id === triggeringComment.comment_id)
+      : undefined;
     let task: PRTask = 'conversation';
     let intent: ParsedIntent = { kind: 'conversation', repositoryId: '' };
     activeTask = task;
@@ -625,6 +655,23 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
     conflictEvidence = preparedConflictEvidence;
 
     const permissionPhase = genericApprovalWrite ? 'approved_write' as const : snapshot.command?.permission === 'read_write_approval' ? 'planning' as const : 'normal' as const;
+    const liveProvider = await getProvider(preparedControlPlane, preparedRuntimeExecution.snapshot.provider.id).catch(() => undefined) as {
+      baseUrl?: string;
+      credentialRef?: string | null;
+      embeddingEnabled?: boolean;
+      embeddingModel?: string | null;
+      embeddingDimension?: number | null;
+      embeddingBaseUrl?: string | null;
+    } | undefined;
+    const providerSnapshot = preparedRuntimeExecution.snapshot.provider;
+    const embeddingEnabled = Boolean(liveProvider?.embeddingEnabled);
+    const framedTier = framedTriggeringComment && 'actor_tier' in framedTriggeringComment
+      ? String((framedTriggeringComment as { actor_tier?: unknown }).actor_tier ?? '')
+      : framedTriggeringComment && 'tier' in framedTriggeringComment
+        ? String((framedTriggeringComment as { tier?: unknown }).tier ?? '')
+        : undefined;
+    const triggerTier = (framedTier && framedTier !== 'unknown' ? framedTier : undefined)
+      ?? await resolveActorTierById(triggeringComment?.author_id);
     const taskOptions = { task, prompt: '', ws, trace, runId, currentBase, execution: preparedRuntimeExecution, permissionPhase,
       approvalMessage: genericApprovalWrite ? '用户批准了你的计划' : undefined,
       preventGitPush: snapshot.command?.permission !== 'read_only',
@@ -633,6 +680,16 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         repo,
         number,
         isolation: lockMode === 'shared' ? 'isolated_snapshot' as const : 'shared_direct' as const,
+        actorId: triggeringComment?.author_id ?? triggeringComment?.author ?? null,
+        actorTier: triggerTier ?? null,
+        embeddingConfig: embeddingEnabled ? {
+          enabled: true,
+          model: liveProvider?.embeddingModel ?? null,
+          dimension: liveProvider?.embeddingDimension ?? null,
+          baseUrl: liveProvider?.embeddingBaseUrl ?? liveProvider?.baseUrl ?? providerSnapshot.base_url ?? null,
+          credentialRef: liveProvider?.credentialRef ?? providerSnapshot.credential_ref ?? null,
+          runtimeHome: config.root,
+        } : null,
       },
       repairStartHead: resumed ? (resumed.remote_head ?? ws.initialHead) : undefined,
       stopSignal: stop.signal, stopRequest: stop.request,
@@ -763,7 +820,8 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
       return await runConversationReply({
         repo, prNumber: number, runId, trace, scm: adapter, projectId,
         taskOptions, seed, beginTask, deliverComment, recipients, finish,
-      });
+        resolveActorTier: (authorId: string) => resolveActorTierById(authorId),
+      } as Parameters<typeof runConversationReply>[0]);
     }
     if (task === 'review') {
       return await runReviewTask({
@@ -809,7 +867,14 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         trace.emit('conflict_approval_interrupted', { approval_id: approvalRecord.approval_id, reason: 'human_stop' });
       }
       await settleGenericApprovalClaim('interrupted');
-      if (lockMode === 'exclusive' && activeWorkspace && changeRequest && ['conflict', 'ci', 'repair', 'review'].includes(activeTask)) {
+      if (
+        activeWorkspace
+        && changeRequest
+        && ['conflict', 'ci', 'repair', 'review'].includes(activeTask)
+        && (lockMode === 'exclusive'
+          || (activeTask === 'review'
+            && liveActiveRuns(await readState(path).catch(() => null)).filter(item => item.run_id !== runId).length === 0))
+      ) {
         await retainWorkspace(path, trace, { run_id: runId, execution_id: executionId, task: activeTask as 'conflict' | 'ci' | 'repair' | 'review',
           base_sha: changeRequest.diffBaseSha ?? changeRequest.target.sha, base_ref: changeRequest.target.ref, workspace: activeWorkspace, pause_reason: 'human_stop',
           remote_head: confirmedRemoteHead, pause_phase: state.phase });

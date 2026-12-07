@@ -1,9 +1,8 @@
-import { existsSync } from 'node:fs';
 import { maxConcurrentReadsPerPr } from '../config/env.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import type { ControlPlaneDb } from '../control-plane/db.ts';
 import { FileLockBusyError } from '../platform/lock.ts';
-import { closeCommunicationStore, communicationDbPath, openCommunicationStore } from './communication-store.ts';
+import { closeCommunicationStore, openCommunicationStore } from './communication-store.ts';
 import type { AutomationTriggerRecord } from './communication-types.ts';
 import type { HumanReply } from './human-reply.ts';
 import { createRunState } from './phases.ts';
@@ -58,8 +57,8 @@ export async function reconcileDeadActiveRuns(root: string, path: string): Promi
 
   if (removedDead.length === 0) return;
   const runsRoot = patchpawPaths(root).runs;
-  const hasCommDb = existsSync(communicationDbPath(root));
-  const store = hasCommDb ? await openCommunicationStore(root) : undefined;
+  const needsCommStore = removedDead.some(dead => Boolean(dead.trigger_id));
+  const store = needsCommStore ? await openCommunicationStore(root) : undefined;
   try {
     for (const dead of removedDead) {
       const perRun = await readPerRunState(runsRoot, dead.run_id).catch(() => null);

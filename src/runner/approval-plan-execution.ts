@@ -2,7 +2,16 @@ import { join } from 'node:path';
 import type { HumanReply } from './human-reply.ts';
 import type { ChangeRequestSnapshot, ScmAdapter } from '../scm/types.ts';
 import type { WorkspaceState } from '../workspace/manager.ts';
-import { assertApprovalProvenance, assertCurrentApprovalPlanFacts, CommandApprovalRejected } from './command-approval.ts';
+import { assertApprovalProvenance, assertCurrentApprovalPlanFacts, CommandApprovalRejected, type EffectiveGitHubTier } from './command-approval.ts';
+import {
+  closeControlPlaneDb,
+  getRepositoryByName,
+  openControlPlaneDb,
+  openPreparedControlPlaneDb,
+  resolveGithubActorTier,
+  type ControlPlaneDb,
+} from '../control-plane/index.ts';
+import { hasConfiguredDatabaseUrl } from '../db/pool.ts';
 import { approvalPlanDeliverySemanticKey, approvalPlanStatePointer, isApprovalPlanCompletionStatus, readCurrentApprovalPlan, updateApprovalPlan, type ApprovalPlanClaim, type ApprovalPlanFinishStatus, readUnfinishedApprovalPlanClaim } from './approval-plans.ts';
 import { readArtifact } from './review-lifecycle.ts';
 import { patchpawPaths } from '../config/paths.ts';
@@ -72,6 +81,34 @@ export interface ApprovalPlanExecutionInput {
   botLogin: string;
   priorLastPatchpawCommit: string | null;
   finish: Finish;
+  controlPlane?: ControlPlaneDb;
+}
+
+async function resolveGitHubApprovalTier(
+  root: string,
+  repo: string,
+  authorId: string | undefined,
+  providedDb?: ControlPlaneDb,
+): Promise<EffectiveGitHubTier> {
+  if (!authorId || !authorId.trim()) return 'stranger_denied';
+  let db = providedDb;
+  let ownsDb = false;
+  if (!db) {
+    try {
+      db = hasConfiguredDatabaseUrl() ? await openControlPlaneDb(root) : await openPreparedControlPlaneDb(root);
+      ownsDb = true;
+    } catch {
+      return 'stranger_denied';
+    }
+  }
+  try {
+    const repository = await getRepositoryByName(db, repo);
+    if (!repository) return 'stranger_denied';
+    const resolved = await resolveGithubActorTier(db, repository.id, authorId);
+    return resolved.tier;
+  } finally {
+    if (ownsDb && db) closeControlPlaneDb(db);
+  }
 }
 
 export async function claimApprovalPlan(input: ApprovalPlanExecutionInput): Promise<{ handled: true; result: unknown; claim?: ApprovalPlanClaim } | { handled: false; claim?: ApprovalPlanClaim }> {
@@ -116,7 +153,10 @@ export async function claimApprovalPlan(input: ApprovalPlanExecutionInput): Prom
       assertCurrentApprovalPlanFacts({ plan: currentApprovalPlan.plan, changeRequest: source, repo, currentBase, workspace, status: 'approved' });
     } else {
       if (currentApprovalPlan.plan.status !== 'published') throw new CommandApprovalRejected('plan_not_published', '当前 Plan 不是等待审批的已发布状态。');
-      assertApprovalProvenance({ reply: triggeringComment, botLogin, plan: currentApprovalPlan.plan });
+      const effectiveTier = triggeringComment && triggeringComment.platform !== 'gitlab' && adapter.kind !== 'gitlab'
+        ? await resolveGitHubApprovalTier(root, repo, triggeringComment.author_id, input.controlPlane)
+        : undefined;
+      assertApprovalProvenance({ reply: triggeringComment, botLogin, plan: currentApprovalPlan.plan, effectiveTier });
       if (triggeringComment?.platform && triggeringComment.platform !== adapter.kind) {
         throw new CommandApprovalRejected('approval_event_invalid', 'Approval 的 SCM provenance 与当前 change request 不匹配。');
       }

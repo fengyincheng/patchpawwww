@@ -5,6 +5,7 @@ import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { excerpt } from '../harness/context/policy.ts';
 import { Trace } from '../harness/trace.ts';
+import { wrapUntrustedScmContent } from './human-feedback.ts';
 
 type Finish = (status: string, extra?: { reason?: string; message?: string; [key: string]: unknown }) => Promise<unknown>;
 type DeliverComment = (purpose: string, semanticKey: string, body: string, mentions: string[], source?: Record<string, string | number | null | undefined>) => Promise<{ publication: unknown }>;
@@ -28,17 +29,35 @@ export interface ConversationRunInput {
   deliverComment: DeliverComment;
   recipients: () => string[];
   finish: Finish;
+  resolveActorTier?: (authorId: string) => Promise<string | undefined> | string | undefined;
 }
 
 export async function runConversationReply(input: ConversationRunInput): Promise<unknown> {
-  const { prNumber, runId, trace, scm, projectId, taskOptions, seed, beginTask, deliverComment, recipients, finish } = input;
+  const { prNumber, runId, trace, scm, projectId, taskOptions, seed, beginTask, deliverComment, recipients, finish, resolveActorTier } = input;
   await beginTask('conversation');
   const conversationTools = {
     read_pr_comments: createTool({ id: 'read_pr_comments', description: 'Read prior PR conversation comments for context, paginated oldest first.',
       inputSchema: z.object({ page: z.number().int().positive().default(1) }),
       execute: async ({ page }: { page: number }) => {
         const comments = await scm.listComments(projectId, prNumber);
-        return excerpt(JSON.stringify(comments.slice((page - 1) * 20, page * 20)));
+        const pageSlice = comments.slice((page - 1) * 20, page * 20);
+        const framed = await Promise.all(
+          pageSlice.map(async comment => {
+            const isBotComment =
+              comment.author.toLowerCase() === scm.botLogin.toLowerCase()
+              || comment.author.toLowerCase().endsWith('[bot]')
+              || (scm.botUserId !== undefined && scm.botUserId === comment.authorId);
+            const tier = isBotComment
+              ? 'bot'
+              : ((resolveActorTier ? await resolveActorTier(comment.authorId) : undefined) ?? 'unknown');
+            return {
+              ...comment,
+              tier,
+              body: wrapUntrustedScmContent(comment.body, { authorId: comment.authorId, tier }),
+            };
+          }),
+        );
+        return excerpt(JSON.stringify(framed));
       } }),
   };
   const conversation = await runConversation({ ...taskOptions, tools: { ...conversationTools } }, await seed());

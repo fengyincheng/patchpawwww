@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hasHumanReplies, readHumanReplies } from './human-feedback.ts';
@@ -9,11 +8,12 @@ import { readUnfinishedConflictApproval } from './conflict-approval.ts';
 import { readUnfinishedApprovalPlanClaim } from './approval-plans.ts';
 import { readPaused, type PausedWorkspace } from './resume.ts';
 import { needsReviewRecovery, readArtifact } from './review-lifecycle.ts';
-import { closeCommunicationStore, communicationDbPath, openCommunicationStore } from './communication-store.ts';
+import { closeCommunicationStore, openCommunicationStore } from './communication-store.ts';
 import type { AutomationTriggerRecord } from './communication-types.ts';
 import type { HumanReply } from './human-reply.ts';
-import { getCommand, getRepositoryByName, getRepositoryByStorageKey, openPreparedControlPlaneDb } from '../control-plane/index.ts';
+import { getCommand, getRepositoryByName, getRepositoryByStorageKey, openControlPlaneDb, openPreparedControlPlaneDb } from '../control-plane/index.ts';
 import type { ControlPlaneDb } from '../control-plane/db.ts';
+import { hasConfiguredDatabaseUrl } from '../db/pool.ts';
 
 async function json(path: string) {
   try { return JSON.parse(await readFile(path, 'utf8')); }
@@ -30,7 +30,6 @@ function inferMentionBot(body: string) {
 }
 
 export async function hasQueuedAutomationTriggersForPr(root: string, repo: string, number: number) {
-  if (!existsSync(communicationDbPath(root))) return false;
   const store = await openCommunicationStore(root);
   try {
     return await store.hasQueuedAutomationTriggers(repo, number);
@@ -40,7 +39,6 @@ export async function hasQueuedAutomationTriggersForPr(root: string, repo: strin
 }
 
 export async function listQueuedAutomationTriggersForPr(root: string, repo: string, number: number, limit = 50): Promise<AutomationTriggerRecord[]> {
-  if (!existsSync(communicationDbPath(root))) return [];
   const store = await openCommunicationStore(root);
   try {
     return await store.listQueuedAutomationTriggersForPr(repo, number, limit);
@@ -86,9 +84,8 @@ function isResumableOrBlockingForRead(retained: PausedWorkspace | null, task: st
 
 async function openOptionalControlPlane(root: string, provided?: ControlPlaneDb): Promise<{ db?: ControlPlaneDb; owns: boolean }> {
   if (provided) return { db: provided, owns: false };
-  const dbPath = patchpawPaths(root).controlPlaneDb;
-  if (!existsSync(dbPath)) return { db: undefined, owns: false };
   try {
+    if (hasConfiguredDatabaseUrl()) return { db: await openControlPlaneDb(root), owns: true };
     return { db: await openPreparedControlPlaneDb(root), owns: true };
   } catch {
     return { db: undefined, owns: false };
