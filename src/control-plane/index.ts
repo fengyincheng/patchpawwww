@@ -17,3 +17,5 @@ export * from './scm-connections.ts';
 export * from './builtin-prompts.ts';
 export * from './builtin-migrations.ts';
 export * from './workflows.ts';
+export * from '../db/auth-store.ts';
+export * from '../db/memory-store.ts';

@@ -1,27 +1,22 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
-import { createClient } from '@libsql/client';
-import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { requireDatabaseUrl } from '../config/env.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import { withRuntimeLock } from './runtime-lock.ts';
 
-export const RUNTIME_BACKUP_SCHEMA_VERSION = 'patchpaw.runtime-backup.v1';
+const execFileAsync = promisify(execFile);
 
-export interface RuntimeBackupDatabase {
-  source: string;
-  relative_path: string;
-  exists: boolean;
-  backup: string | null;
-  source_main_sha256?: string;
-  source_snapshot?: string;
-  source_snapshot_sha256?: string;
-  integrity?: string;
-  backup_integrity?: string;
-  journal_mode?: string;
-  wal_bytes?: number;
-  bytes?: number;
-  sha256?: string;
+export const RUNTIME_BACKUP_SCHEMA_VERSION = 'patchpaw.runtime-backup.v2';
+
+export interface RuntimeBackupPgDump {
+  format: 'custom';
+  file: string;
+  bytes: number;
+  sha256: string;
+  database_url_redacted: string;
 }
 
 export interface RuntimeBackupFile {
@@ -36,11 +31,42 @@ export interface RuntimeBackupReport {
   runtime_home: string;
   backup_path: string;
   active_workers: Array<{ path: string; pid: number }>;
-  databases: RuntimeBackupDatabase[];
+  pg_dump: RuntimeBackupPgDump;
   copied_paths: string[];
   missing_paths: string[];
   files: RuntimeBackupFile[];
   excluded_paths: string[];
+}
+
+export type PgDumpRunner = (databaseUrl: string, outputFile: string) => Promise<void>;
+
+export function redactDatabaseUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password) parsed.password = '***';
+    return parsed.toString();
+  } catch {
+    return '***';
+  }
+}
+
+async function defaultPgDumpRunner(databaseUrl: string, outputFile: string): Promise<void> {
+  try {
+    await execFileAsync('pg_dump', [
+      '--format=custom',
+      '--no-owner',
+      '--no-privileges',
+      '--file',
+      outputFile,
+      databaseUrl,
+    ], { maxBuffer: 10 * 1024 * 1024 });
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { stderr?: string };
+    if (err.code === 'ENOENT') {
+      throw new Error('pg_dump binary was not found in PATH; install postgresql-client to run backups.');
+    }
+    throw new Error(`pg_dump failed: ${err.stderr?.trim() || err.message}`);
+  }
 }
 
 function portableRelative(root: string, path: string) {
@@ -86,10 +112,6 @@ async function activeWorkers(stateRoot: string) {
   return workers;
 }
 
-function sqlString(value: string) {
-  return `'${value.replaceAll("'", "''")}'`;
-}
-
 async function sha256(path: string) {
   return createHash('sha256').update(await readFile(path)).digest('hex');
 }
@@ -100,50 +122,6 @@ async function fileBytes(path: string) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
     throw error;
   }
-}
-
-async function databaseBackup(source: string, runtimeHome: string, stagingRoot: string): Promise<RuntimeBackupDatabase> {
-  const relativePath = portableRelative(runtimeHome, source);
-  const result: RuntimeBackupDatabase = { source, relative_path: relativePath, exists: await exists(source), backup: null };
-  if (!result.exists) return result;
-
-  const destination = join(stagingRoot, 'databases', relativePath);
-  const sourceSnapshot = join(stagingRoot, 'database-snapshots', relativePath);
-  await mkdir(join(destination, '..'), { recursive: true, mode: 0o700 });
-  await mkdir(join(sourceSnapshot, '..'), { recursive: true, mode: 0o700 });
-  const client = createClient({ url: pathToFileURL(source).href, timeout: 5000 });
-  try {
-    const integrity = String((await client.execute('PRAGMA integrity_check')).rows[0]?.integrity_check ?? '');
-    if (integrity !== 'ok') throw new Error(`SQLite integrity check failed for ${source}: ${integrity}`);
-    const journalMode = String((await client.execute('PRAGMA journal_mode')).rows[0]?.journal_mode ?? '');
-    result.integrity = integrity;
-    result.journal_mode = journalMode;
-    result.wal_bytes = await fileBytes(`${source}-wal`);
-    result.source_main_sha256 = await sha256(source);
-    // VACUUM INTO takes a transactionally consistent snapshot, including WAL state;
-    // copying only the main database file would be unsafe while the service is live.
-    await client.execute(`VACUUM INTO ${sqlString(sourceSnapshot)}`);
-  } finally { client.close(); }
-
-  const sourceSnapshotClient = createClient({ url: pathToFileURL(sourceSnapshot).href, timeout: 5000 });
-  try {
-    const snapshotIntegrity = String((await sourceSnapshotClient.execute('PRAGMA integrity_check')).rows[0]?.integrity_check ?? '');
-    if (snapshotIntegrity !== 'ok') throw new Error(`SQLite source snapshot integrity check failed for ${sourceSnapshot}: ${snapshotIntegrity}`);
-  } finally { sourceSnapshotClient.close(); }
-  result.source_snapshot = `database-snapshots/${relativePath}`;
-  result.source_snapshot_sha256 = await sha256(sourceSnapshot);
-  await cp(sourceSnapshot, destination, { force: false, errorOnExist: true });
-
-  const backupClient = createClient({ url: pathToFileURL(destination).href, timeout: 5000 });
-  try {
-    result.backup_integrity = String((await backupClient.execute('PRAGMA integrity_check')).rows[0]?.integrity_check ?? '');
-    if (result.backup_integrity !== 'ok') throw new Error(`SQLite backup integrity check failed for ${destination}: ${result.backup_integrity}`);
-  } finally { backupClient.close(); }
-  result.backup = `databases/${relativePath}`;
-  result.bytes = await fileBytes(destination);
-  result.sha256 = await sha256(destination);
-  if (result.source_snapshot_sha256 !== result.sha256) throw new Error(`SQLite source/copy snapshot hash mismatch for ${source}`);
-  return result;
 }
 
 async function durableFileRecords(root: string, relativeRoot: string): Promise<RuntimeBackupFile[]> {
@@ -163,7 +141,7 @@ async function copyDurablePath(source: string, runtimeHome: string, stagingRoot:
   const destination = join(stagingRoot, 'files', portableRelative(runtimeHome, source));
   await mkdir(join(destination, '..'), { recursive: true, mode: 0o700 });
   await cp(source, destination, { recursive: true, force: false, errorOnExist: true });
-  return durableFileRecords(destination, relative(runtimeHome, source));
+  return durableFileRecords(destination, relative(runtimeHome, source).split(sep).join('/'));
 }
 
 async function protectSecretTree(path: string): Promise<void> {
@@ -183,13 +161,20 @@ async function copySecretPath(source: string, runtimeHome: string, stagingRoot: 
 }
 
 /**
- * Create a rollback artifact for a runtime home. SCM slots are included so a
- * restored control plane can reconnect without manual re-entry; provider
- * secrets remain excluded. SQLite files are copied through VACUUM INTO so a
- * live WAL database is backed up from a consistent snapshot.
+ * Create a rollback artifact for a PostgreSQL-backed PatchPaw runtime home.
+ * Captures a consistent custom-format `pg_dump` alongside durable runtime state
+ * and SCM secret slots (provider secrets remain excluded).
  */
-export async function backupRuntime(options: { runtimeHome: string; destination?: string }): Promise<RuntimeBackupReport> {
+export async function backupRuntime(options: {
+  runtimeHome: string;
+  destination?: string;
+  databaseUrl?: string;
+  pgDumpRunner?: PgDumpRunner;
+}): Promise<RuntimeBackupReport> {
   const runtimeHome = resolve(options.runtimeHome);
+  const databaseUrl = requireDatabaseUrl(options.databaseUrl);
+  const runDump = options.pgDumpRunner ?? defaultPgDumpRunner;
+
   return withRuntimeLock(runtimeHome, 'exclusive', true, async () => {
     const paths = patchpawPaths(runtimeHome);
     const workers = await activeWorkers(paths.state);
@@ -202,10 +187,21 @@ export async function backupRuntime(options: { runtimeHome: string; destination?
     let committed = false;
     try {
       await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
-      const databaseSources = [paths.communicationDb, paths.controlPlaneDb,
-        ...(await entries(paths.memory)).filter(entry => entry.isFile() && entry.name.endsWith('.db')).map(entry => join(paths.memory, entry.name))];
-      const databases = [];
-      for (const source of databaseSources) databases.push(await databaseBackup(source, runtimeHome, stagingRoot));
+      const dumpRel = 'databases/patchpaw.dump';
+      const dumpPath = join(stagingRoot, dumpRel);
+      await mkdir(join(dumpPath, '..'), { recursive: true, mode: 0o700 });
+      await runDump(databaseUrl, dumpPath);
+      if (!await exists(dumpPath)) {
+        throw new Error(`pg_dump did not produce backup file: ${dumpPath}`);
+      }
+      await chmod(dumpPath, 0o600);
+      const pgDumpMeta: RuntimeBackupPgDump = {
+        format: 'custom',
+        file: dumpRel,
+        bytes: await fileBytes(dumpPath),
+        sha256: await sha256(dumpPath),
+        database_url_redacted: redactDatabaseUrl(databaseUrl),
+      };
 
       const durableSources = [paths.state, paths.outbox, paths.runs, paths.snapshots];
       const scmSecretSources = [join(paths.secrets, 'scm'), join(paths.secrets, 'scm-webhook')];
@@ -231,13 +227,10 @@ export async function backupRuntime(options: { runtimeHome: string; destination?
         runtime_home: runtimeHome,
         backup_path: backupRoot,
         active_workers: workers,
-        databases,
+        pg_dump: pgDumpMeta,
         copied_paths: copiedPaths,
         missing_paths: missingPaths,
         files,
-        // The root label records that unrecognised/provider secret material is
-        // excluded; the two explicit SCM child paths above are included with
-        // their restricted file modes.
         excluded_paths: ['secrets', 'repos', 'workspaces', 'logs', 'cache', 'tmp', 'locks'],
       };
       await writeFile(join(stagingRoot, 'manifest.json'), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });

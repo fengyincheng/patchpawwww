@@ -69,6 +69,10 @@ export interface Provider {
   baseUrl: string;
   credentialRef: string | null;
   requestOptions: Record<string, string | number | boolean>;
+  embeddingEnabled: boolean;
+  embeddingModel: string | null;
+  embeddingDimension: number | null;
+  embeddingBaseUrl: string | null;
   enabled: boolean;
   revision: number;
   createdAt: string;
@@ -243,6 +247,10 @@ export interface ProviderInput {
   baseUrl: string;
   credentialRef?: string | null;
   requestOptions?: Record<string, string | number | boolean>;
+  embeddingEnabled?: boolean;
+  embeddingModel?: string | null;
+  embeddingDimension?: number | null;
+  embeddingBaseUrl?: string | null;
   enabled?: boolean;
 }
 

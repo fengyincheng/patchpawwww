@@ -23,6 +23,23 @@ export function maxConcurrentReadsPerPr(raw = process.env.PATCHPAW_MAX_CONCURREN
   return parsed;
 }
 
+export function requireDatabaseUrl(raw = process.env.DATABASE_URL): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    throw new Error('DATABASE_URL is required in PostgreSQL runtime.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('DATABASE_URL must be a valid PostgreSQL connection URL.');
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error('DATABASE_URL must use the postgres:// or postgresql:// scheme.');
+  }
+  return trimmed;
+}
+
 const optionalEnvString = <T extends z.ZodTypeAny>(schema: T) => z.preprocess(value => typeof value === 'string' && !value.trim() ? undefined : value, schema.optional());
 const optionalEnvNumber = z.preprocess(value => typeof value === 'string' && !value.trim() ? undefined : value, z.coerce.number().int().positive().optional());
 
@@ -30,6 +47,7 @@ export function loadConfig() {
   // Absolute path: PM2/restarts do not depend on the caller's working directory.
   loadProjectEnvIfPresent();
   const env = z.object({
+    DATABASE_URL: optionalEnvString(z.string().trim().min(1)),
     PATCHPAW_GITHUB_APP_ID: optionalEnvNumber,
     PATCHPAW_GITHUB_APP_SLUG: optionalEnvString(z.string().trim().regex(/^[\w.-]+$/)),
     PATCHPAW_GITHUB_WEBHOOK_SECRET: optionalEnvString(z.string().min(1)),
@@ -49,6 +67,7 @@ export function loadConfig() {
     throw new Error(`Invalid configuration fields: ${env.error.issues.map(i => i.path.join('.')).join(', ')}`);
   }
   const value = env.data;
+  const databaseUrl = requireDatabaseUrl(value.DATABASE_URL);
   const githubFields = [value.PATCHPAW_GITHUB_APP_ID, value.PATCHPAW_GITHUB_APP_SLUG, value.PATCHPAW_GITHUB_WEBHOOK_SECRET, value.PATCHPAW_GITHUB_PRIVATE_KEY_PATH, value.PATCHPAW_GITHUB_TEST_REPO];
   const githubConfigured = githubFields.every(Boolean);
   if (!githubConfigured && githubFields.some(Boolean)) throw new Error('GitHub configuration is incomplete; set all PATCHPAW_GITHUB_* fields or disable GitHub.');
@@ -73,8 +92,8 @@ export function loadConfig() {
   }
   const runtimeHome = configuredRuntimeHome(value.PATCHPAW_HOME);
   const paths: PatchPawPaths = patchpawPaths(runtimeHome);
-  if (!githubConfigured && !gitlabConnections.length && !existsSync(paths.controlPlaneDb)) throw new Error('Configure GitHub App, a GitLab connection, or an existing control-plane connection.');
   return {
+    databaseUrl,
     githubConfigured,
     appId: value.PATCHPAW_GITHUB_APP_ID ?? 0,
     appSlug: value.PATCHPAW_GITHUB_APP_SLUG,
