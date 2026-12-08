@@ -12,32 +12,45 @@ import {
   copyPublicPrompt,
   copyPublicSkill,
   createCommand,
+  createManualMemoryItem,
   createProvider,
   createProviderModel,
   createPrompt,
   createRepository,
+  createRepositoryActorPermission,
   createSkill,
+  deleteMemoryItem,
   deleteProviderModel,
   deletePrompt,
+  deleteRepositoryActorPermission,
   deleteSkill,
   discoverManagedRepositories,
   getCommand,
   getConversationProfile,
   getProvider,
-  getRepository,
+  getRepositoryAccessPolicy,
   getProviderModel,
   listCommands,
+  listMemoryItems,
   listPrompts,
   listProviderModels,
   listProviders,
+  listRepositoryActorPermissions,
   listSkills,
   newRunBuiltinPrompts,
   openControlPlaneDb,
   PROVIDER_TYPES,
+  repoMemoryScopeKey,
+  resolveGithubActorTier,
   SecretStore,
   setProviderCredential,
   updateCommand,
+  updateMemoryItem,
   updatePrompt,
+  updateProvider,
+  updateRepositoryActorPermission,
+  upsertMemoryItem,
+  upsertRepositoryAccessPolicy,
   CONTROL_PLANE_MIGRATION_VERSION,
   CONTROL_PLANE_SCHEMA_VERSION,
 } from '../src/control-plane/index.ts';
@@ -50,7 +63,6 @@ test('control-plane schema, paths, revisions, copy independence, and atomic comm
   const root = await mkdtemp(join(tmpdir(), 'patchpaw-control-plane-'));
   const db = await openControlPlaneDb(root);
   try {
-    assert.equal((await db.execute('PRAGMA journal_mode')).rows[0].journal_mode, 'wal');
     assert.equal(await db.getMeta('schema_version'), CONTROL_PLANE_SCHEMA_VERSION);
     assert.equal(await db.getMeta('migration_version'), String(CONTROL_PLANE_MIGRATION_VERSION));
     assert.equal(patchpawPaths(root).controlPlaneDb, db.path);
@@ -73,12 +85,37 @@ test('control-plane schema, paths, revisions, copy independence, and atomic comm
     assert.equal(changed.revision, 2);
     await expectCode(updatePrompt(db, repoPrompt.id, { content: 'lost update' }, { expectedRevision: 1 }), 'revision_conflict');
 
-    const provider = await createProvider(db, { type: 'zhipu', displayName: 'Zhipu', baseUrl: 'https://provider.test/v1', credentialRef: 'env:ZAI_API_KEY' });
+    const provider = await createProvider(db, {
+      type: 'zhipu',
+      displayName: 'Zhipu',
+      baseUrl: 'https://provider.test/v1',
+      credentialRef: 'env:ZAI_API_KEY',
+      embeddingEnabled: true,
+      embeddingModel: 'embedding-3',
+      embeddingDimension: 1536,
+      embeddingBaseUrl: 'https://embed.provider.test/v1',
+    });
+    assert.equal(provider.embeddingEnabled, true);
+    assert.equal(provider.embeddingModel, 'embedding-3');
+    assert.equal(provider.embeddingDimension, 1536);
+    assert.equal(provider.embeddingBaseUrl, 'https://embed.provider.test/v1');
+
+    await expectCode(
+      updateProvider(db, provider.id, { embeddingDimension: -5 }, { expectedRevision: provider.revision }),
+      'invalid_configuration',
+    );
+    await expectCode(
+      updateProvider(db, provider.id, { embeddingBaseUrl: 'https://user:secret@embed.test/v1' }, { expectedRevision: provider.revision }),
+      'invalid_configuration',
+    );
+
     const modelA = await createProviderModel(db, { providerId: provider.id, modelIdentifier: 'glm-4-example' });
     const modelB = await createProviderModel(db, { providerId: provider.id, modelIdentifier: 'glm-5-example' });
     assert.deepEqual((await listProviderModels(db, provider.id)).map(model => model.modelIdentifier), ['glm-4-example', 'glm-5-example']);
-    const command = await createCommand(db, { repositoryId: repository.id, slashName: '/Review-Custom', displayName: 'Custom review', executionType: 'review', permission: 'read_only', providerModelId: modelA.id,
-      promptBindings: [{ assetId: repoPrompt.id, position: 1, enabled: true, bindingKind: 'main' }], skillBindings: [{ assetId: repoSkill.id, position: 1, enabled: true }] });
+    const command = await createCommand(db, {
+      repositoryId: repository.id, slashName: '/Review-Custom', displayName: 'Custom review', executionType: 'review', permission: 'read_only', providerModelId: modelA.id,
+      promptBindings: [{ assetId: repoPrompt.id, position: 1, enabled: true, bindingKind: 'main' }], skillBindings: [{ assetId: repoSkill.id, position: 1, enabled: true }],
+    });
     assert.equal(command.slashName, 'review-custom');
     assert.equal(command.providerModelId, modelA.id);
     assert.equal((await getCommand(db, command.id))?.promptBindings[0].assetId, repoPrompt.id);
@@ -89,6 +126,67 @@ test('control-plane schema, paths, revisions, copy independence, and atomic comm
     await expectCode(deletePrompt(db, repoPrompt.id, { expectedRevision: changed.revision }), 'referenced_resource');
     await expectCode(deleteProviderModel(db, modelA.id, { expectedRevision: 1 }), 'referenced_resource');
     assert.equal((await getProvider(db, provider.id))?.credentialRef, 'env:ZAI_API_KEY');
+  } finally { closeControlPlaneDb(db); }
+});
+
+test('repository access policy, actor permissions, and repo memory authority precedence', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'patchpaw-auth-mem-'));
+  const db = await openControlPlaneDb(root);
+  try {
+    const repo = await createRepository(db, { fullName: 'Owner/AuthRepo' });
+
+    // Default policy denies strangers
+    const defaultPolicy = await getRepositoryAccessPolicy(db, repo.id);
+    assert.equal(defaultPolicy.allowStrangerLv0, false);
+    assert.equal((await resolveGithubActorTier(db, repo.id, '999')).tier, 'stranger_denied');
+
+    // Enabling allow_stranger_lv0 grants lv0 to unknown GitHub users
+    const updatedPolicy = await upsertRepositoryAccessPolicy(db, repo.id, { allowStrangerLv0: true });
+    assert.equal(updatedPolicy.allowStrangerLv0, true);
+    assert.equal((await resolveGithubActorTier(db, repo.id, '999')).tier, 'lv0');
+
+    // Explicit blocked ALWAYS overrides allow_stranger_lv0
+    const blocked = await createRepositoryActorPermission(db, repo.id, { githubUserId: '999', loginCached: 'bad-user', tier: 'blocked' });
+    assert.equal((await resolveGithubActorTier(db, repo.id, '999')).tier, 'blocked');
+    await expectCode(createRepositoryActorPermission(db, repo.id, { githubUserId: '999', tier: 'lv1' }), 'slug_conflict');
+
+    const lv2 = await createRepositoryActorPermission(db, repo.id, { githubUserId: '100', loginCached: 'maintainer', tier: 'lv2' });
+    assert.equal((await resolveGithubActorTier(db, repo.id, 100)).tier, 'lv2');
+    assert.equal((await listRepositoryActorPermissions(db, repo.id)).length, 2);
+
+    const demoted = await updateRepositoryActorPermission(db, repo.id, lv2.id, { tier: 'lv1' });
+    assert.equal(demoted.tier, 'lv1');
+    await deleteRepositoryActorPermission(db, repo.id, blocked.id);
+    assert.equal((await resolveGithubActorTier(db, repo.id, '999')).tier, 'lv0');
+
+    // Memory authority tier conflict resolution: manual > explicit_declaration > auto_extracted
+    const scopeKey = repoMemoryScopeKey(repo.fullNameNormalized);
+    const manual = await createManualMemoryItem(db, {
+      scopeType: 'repo',
+      scopeKey,
+      factKey: 'test_cmd',
+      kind: 'rule',
+      content: 'Always run npm test',
+      keywords: ['npm', 'test'],
+    });
+    const lowerOverwrite = await upsertMemoryItem(db, {
+      scopeType: 'repo',
+      scopeKey,
+      factKey: 'test_cmd',
+      authorityTier: 'explicit_declaration',
+      content: 'Run yarn test',
+    });
+    assert.equal(lowerOverwrite.applied, false);
+    assert.equal(lowerOverwrite.reason, 'lower_authority');
+    assert.equal(lowerOverwrite.item.content, 'Always run npm test');
+
+    const edited = await updateMemoryItem(db, manual.id, { content: 'Always run npm run check && npm test' }, { scopeType: 'repo', scopeKey });
+    assert.equal(edited.content, 'Always run npm run check && npm test');
+    assert.equal((await listMemoryItems(db, { scopeType: 'repo', scopeKey, status: 'active' })).length, 1);
+
+    await deleteMemoryItem(db, manual.id, { expectedScope: { scopeType: 'repo', scopeKey } });
+    assert.equal((await listMemoryItems(db, { scopeType: 'repo', scopeKey, status: 'active' })).length, 0);
+    assert.equal((await listMemoryItems(db, { scopeType: 'repo', scopeKey, status: 'deleted' })).length, 1);
   } finally { closeControlPlaneDb(db); }
 });
 

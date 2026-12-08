@@ -45,9 +45,16 @@ export function invalid(message: string, field?: string): never {
   throw new ControlPlaneError('invalid_configuration', message, field);
 }
 
-export function isSqliteConstraint(error: unknown) {
-  return error instanceof Error && /constraint|unique|foreign key/i.test(error.message);
+const PG_CONSTRAINT_CODES = new Set(['23505', '23503', '23514', '23502']);
+
+export function isDbConstraint(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string' && PG_CONSTRAINT_CODES.has(code)) return true;
+  return /constraint|unique|foreign key|duplicate key|violates/i.test(error.message);
 }
+
+export const isSqliteConstraint = isDbConstraint;
 
 export function rethrowConstraint(error: unknown, fallback: string): never {
   if (error instanceof ControlPlaneError) throw error;

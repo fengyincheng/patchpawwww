@@ -1,4 +1,5 @@
 import { configuredRuntimeHome, loadProjectEnvIfPresent } from '../src/config/env.ts';
+import { closeAllPgPools } from '../src/db/pool.ts';
 import { openControlPlaneDb } from '../src/control-plane/db.ts';
 import { BUILTIN_ASSET_MIGRATION_IDS, listBuiltinAssetMigrations, runBuiltinAssetMigrations } from '../src/control-plane/builtin-migrations.ts';
 
@@ -29,4 +30,5 @@ try {
   process.exitCode = 1;
 } finally {
   db.close();
+  await closeAllPgPools();
 }

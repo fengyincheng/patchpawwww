@@ -1,19 +1,22 @@
 import { TaskStopped } from '../runner/stop.ts';
 import { createCodingAgent } from '@mastra/core/coding-agent';
 import type { ToolsInput } from '@mastra/core/agent';
+import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 import { Mastra } from '@mastra/core/mastra';
 import {
-  mergeIsolatedPrMemory,
-  prepareIsolatedPrMemory,
-  taskMemory,
+  commitPrMemorySession,
+  preparePrMemorySession,
+  prThreadId,
   type PRMemory,
-  type PreparedIsolatedMemory,
+  type PreparedPrMemorySession,
+  type SessionMessageEntry,
 } from './pr-memory.ts';
 import { Workspace, LocalFilesystem, LocalSandbox, WORKSPACE_TOOLS } from '@mastra/core/workspace';
 import { createTool } from '@mastra/core/tools';
-import { Memory } from '@mastra/memory';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
+import { buildContextEnvelope, createUserDBMessage } from './memory/context-envelope.ts';
+import { ToolResultProjector } from './memory/projector.ts';
 import { createModel } from './model.ts';
 import { ProviderUnavailable } from './retry.ts';
 import { contextPolicy, excerpt, isOutputTruncated } from './context/policy.ts';
@@ -329,50 +332,89 @@ export function createTaskSession(options: TaskOptions) {
     },
   };
 
-  type SessionRuntime = {
-    storage: ReturnType<typeof taskMemory>['storage'];
-    state: ReturnType<typeof taskMemory>['state'];
-    memory: Memory;
-    mastra: Mastra;
-    preparedMemory?: PreparedIsolatedMemory;
-  };
+  const threadId = options.prMemory ? prThreadId(options.prMemory.repo, options.prMemory.number) : `run:${options.runId}`;
+  const projector = new ToolResultProjector();
+  const sessionEntries: SessionMessageEntry[] = [];
 
-  const buildRuntime = (preparedMemory?: PreparedIsolatedMemory): SessionRuntime => {
-    const { storage, state } = taskMemory(options.prMemory, options.runId, trace.dir);
-    const memory = new Memory({ storage, options: { lastMessages: contextPolicy.lastMessages,
-      semanticRecall: false, workingMemory: { enabled: false }, generateTitle: false } });
-    const agent = createCodingAgent({ id: task, name: `PatchPaw ${task}`, model: model.model, workspace, memory,
-      errorProcessors: [], // Retry policy is centralized at the current provider call, with no hidden second retry stack.
-      instructions: agentInstructions,
-      tools: agentTools,
-      hooks: agentHooks,
-    });
-    const mastra = new Mastra({ agents: { [task]: agent }, storage, logger: false });
-    return { storage, state, memory, mastra, preparedMemory };
-  };
+  const agent = createCodingAgent({ id: task, name: `PatchPaw ${task}`, model: model.model, workspace,
+    errorProcessors: [], // Retry policy is centralized at the current provider call, with no hidden second retry stack.
+    instructions: agentInstructions,
+    tools: agentTools,
+    hooks: agentHooks,
+  });
+  const mastra = new Mastra({ agents: { [task]: agent }, logger: false });
 
-  let syncRuntime: SessionRuntime | undefined = isolatedMemory ? undefined : buildRuntime();
-  let runtimePromise: Promise<SessionRuntime> | undefined;
-  const ensureRuntime = async (): Promise<SessionRuntime> => {
-    if (syncRuntime) return syncRuntime;
-    runtimePromise ??= (async () => {
-      const prepared = options.prMemory ? await prepareIsolatedPrMemory(options.prMemory, trace.dir) : undefined;
-      if (prepared) trace.emit('pr_memory_isolated', { thread: prepared.threadId, baseline_messages: prepared.baselineMessageIds.size });
-      const runtime = buildRuntime(prepared);
-      syncRuntime = runtime;
-      return runtime;
+  let preparedMemory: PreparedPrMemorySession | undefined;
+  let preparedMemoryPromise: Promise<PreparedPrMemorySession | undefined> | undefined;
+  const ensurePreparedMemory = async (queryText: string): Promise<PreparedPrMemorySession | undefined> => {
+    if (!options.prMemory) return undefined;
+    if (preparedMemory) return preparedMemory;
+    preparedMemoryPromise ??= (async () => {
+      const prepared = await preparePrMemorySession(options.prMemory!, queryText);
+      trace.emit('pr_memory_snapshot_loaded', {
+        thread: prepared.threadId,
+        isolation: prepared.isolation,
+        generation: prepared.snapshot.thread.generation,
+        base_history_version: prepared.snapshot.thread.historyVersion,
+        baseline_messages: prepared.snapshot.messages.length,
+        recalled_memories: prepared.recalledMemories.length,
+      });
+      if (isolatedMemory) {
+        trace.emit('pr_memory_isolated', { thread: prepared.threadId, baseline_messages: prepared.snapshot.messages.length });
+      }
+      preparedMemory = prepared;
+      return prepared;
     })();
-    return runtimePromise;
+    return preparedMemoryPromise;
   };
-  const initialThreadState = taskMemory(options.prMemory, options.runId, trace.dir).state;
+
   let turn = 0;
   const signal = AbortSignal.timeout(budget.taskMs);
   const interrupt = () => { void workspace.sandbox?.stop?.().catch(() => {}); };
   options.stopSignal?.addEventListener('abort', interrupt, { once: true });
   let stopSession: () => Promise<never>;
 
+  const extractTurnResponseMessages = (
+    result: Awaited<ReturnType<typeof agent.generate>>,
+    inputIds: Set<string>,
+  ): MastraDBMessage[] => {
+    const dbMessages = result.response?.dbMessages;
+    if (Array.isArray(dbMessages) && dbMessages.length > 0) {
+      return dbMessages;
+    }
+    if (Array.isArray(result.messages) && result.messages.length > 0) {
+      const filtered = result.messages.filter(msg => !inputIds.has(msg.id));
+      if (filtered.length > 0) return filtered;
+    }
+    if (result.text.trim()) {
+      return [{
+        id: randomUUID(),
+        threadId,
+        resourceId: threadId,
+        role: 'assistant',
+        createdAt: new Date(),
+        content: { format: 2, parts: [{ type: 'text', text: result.text }] },
+      }];
+    }
+    return [];
+  };
+
   const generateTurn = async (prompt: string, phase: AgentTurnPhase, index: number) => {
-    const runtime = await ensureRuntime();
+    const prepared = await ensurePreparedMemory(prompt);
+    const promptId = randomUUID();
+    const envelope = buildContextEnvelope({
+      threadId,
+      snapshot: prepared?.snapshot,
+      sessionMessages: sessionEntries.map(entry => entry.message),
+      recalledMemories: prepared?.recalledMemories,
+      currentPrompt: prompt,
+      currentPromptId: promptId,
+      projector,
+      lastMessages: contextPolicy.lastMessages,
+      runId: options.runId,
+    });
+    const inputIds = new Set(envelope.messages.map(msg => msg.id));
+
     const maxSteps = phase === 'execution' ? budget.maxSteps
       : phase === 'final_answer' ? budget.finalAnswerSteps : budget.closeoutSteps;
     const activeTools = phase === 'stop' ? ['submit_stop_report']
@@ -383,18 +425,43 @@ export function createTaskSession(options: TaskOptions) {
       : phase === 'final_answer'
         ? AbortSignal.any([AbortSignal.timeout(budget.finalAnswerMs), ...(options.stopSignal ? [options.stopSignal] : [])])
         : phase === 'closeout' ? AbortSignal.timeout(budget.closeoutMs) : AbortSignal.timeout(budget.closeoutMs);
-    trace.emit('task_turn_start', { task, turn: index, prompt, thread: runtime.state.thread, phase, closeout: phase === 'closeout' || phase === 'stop' });
-    const result = await runtime.mastra.getAgent(task).generate(prompt, { memory: runtime.state, maxSteps,
+    trace.emit('task_turn_start', {
+      task, turn: index, prompt, thread: threadId, phase,
+      closeout: phase === 'closeout' || phase === 'stop',
+      context_stats: envelope.stats,
+    });
+    const result = await mastra.getAgent(task).generate(envelope.messages, { maxSteps,
       abortSignal,
       activeTools,
-      prepareStep: ({ stepNumber, systemMessages, tools }) => {
+      prepareStep: ({ stepNumber, messages, systemMessages, tools }) => {
+        const projectedStep = projector.projectRollingStepMessages(
+          messages as unknown as Array<Record<string, unknown>>,
+          { runId: options.runId },
+        );
+        const projectedMessages = projectedStep.collapsedCount > 0
+          ? (projectedStep.messages as unknown as MastraDBMessage[])
+          : undefined;
+        const mergedSystemMessages = envelope.systemMessages.length > 0
+          ? [...systemMessages, ...envelope.systemMessages]
+          : systemMessages;
         if (phase !== 'execution') {
           const allowed = new Set(activeTools ?? []);
-          return { activeTools, tools: Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => allowed.has(name))) };
+          return {
+            activeTools,
+            tools: Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => allowed.has(name))),
+            ...(envelope.systemMessages.length > 0 ? { systemMessages: mergedSystemMessages } : {}),
+            ...(projectedMessages ? { messages: projectedMessages } : {}),
+          };
         }
         const normalTools = Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => name !== 'submit_stop_report'));
         const remaining = maxSteps - stepNumber;
-        if (remaining !== Math.min(10, maxSteps) && remaining !== 3) return { tools: normalTools };
+        if (remaining !== Math.min(10, maxSteps) && remaining !== 3) {
+          return {
+            tools: normalTools,
+            ...(envelope.systemMessages.length > 0 ? { systemMessages: mergedSystemMessages } : {}),
+            ...(projectedMessages ? { messages: projectedMessages } : {}),
+          };
+        }
         const critical = remaining <= 3;
         const customGuidance = renderRuntimePrompt(options, 'runtime-budget', {
           remaining, guidance: critical
@@ -404,7 +471,11 @@ export function createTaskSession(options: TaskOptions) {
         const guidance = convergenceInstruction(customGuidance, remaining, critical);
         trace.emit(critical ? 'budget_critical' : 'budget_warning', { task, turn: index, remaining,
           guidance_injected: Boolean(guidance), guidance_source: customGuidance?.trim() ? 'snapshot' : 'code_owned' });
-        return { tools: normalTools, systemMessages: [...systemMessages, { role: 'system', content: guidance }] };
+        return {
+          tools: normalTools,
+          systemMessages: [...mergedSystemMessages, { role: 'system', content: guidance }],
+          ...(projectedMessages ? { messages: projectedMessages } : {}),
+        };
       },
       stopWhen: () => stopping ? !!stopReport : !!options.stopSignal?.aborted || help.requested() || !!options.stopWhen?.(),
       modelSettings: { maxRetries: 0, temperature: 0.2, maxOutputTokens: outputBudget.effective },
@@ -432,6 +503,23 @@ export function createTaskSession(options: TaskOptions) {
     if (phase !== 'stop' && help.requested()) throw new HumanHelpRequested(help.reason());
     if (model.isUnavailable()) throw new ProviderUnavailable();
     if (result.error) throw new Error('Agent runtime error');
+
+    // Maintain in-session message list across intra-session turns (execution, finalAnswer,
+    // conversation-retry, review/repair/ci retries, stop closeout). Persisted to pr_messages
+    // ONLY atomically at close() when hasCompletedTurn === true.
+    let stepIdx = 0;
+    sessionEntries.push({
+      turnIndex: index,
+      stepIndex: stepIdx++,
+      message: createUserDBMessage(prompt, threadId, promptId),
+    });
+    for (const responseMsg of extractTurnResponseMessages(result, inputIds)) {
+      sessionEntries.push({
+        turnIndex: index,
+        stepIndex: stepIdx++,
+        message: responseMsg,
+      });
+    }
     // A turn can span several tool-call rounds and `result.text` concatenates them all. Only a
     // last step that no longer calls a tool is a final answer; text attached to a tool-call step
     // is working narration, and falling back to `result.text` would republish it.
@@ -505,9 +593,7 @@ export function createTaskSession(options: TaskOptions) {
     stopping = true;
     hasCompletedTurn = false;
     await workspace.sandbox?.stop?.();
-    const runtime = syncRuntime;
-    if (runtime) await runtime.memory.settled();
-    trace.emit('human_stop_closeout_started', { task, thread: initialThreadState.thread });
+    trace.emit('human_stop_closeout_started', { task, thread: threadId });
     try {
       const closeout = renderRuntimePrompt(options, 'stop-closeout', { humanMessage: JSON.stringify(options.stopRequest?.() ?? null) }, true);
       if (closeout) await generateTurn(closeout, 'stop', ++turn);
@@ -516,12 +602,12 @@ export function createTaskSession(options: TaskOptions) {
       trace.emit('human_stop_closeout_failed', { message: error instanceof Error ? error.message : String(error) });
     }
     const summary = stopReport ?? new TaskStopped().message;
-    trace.save('stop-report.json', { status: 'stopped', source: stopReport ? 'agent' : 'harness', summary, thread: initialThreadState.thread });
+    trace.save('stop-report.json', { status: 'stopped', source: stopReport ? 'agent' : 'harness', summary, thread: threadId });
     throw new TaskStopped(summary);
   };
 
   return {
-    thread: initialThreadState.thread,
+    thread: threadId,
     async freeze() { await workspace.sandbox?.stop?.(); },
     async turnResult(prompt: string, closeout: boolean | 'stop' = false): Promise<TaskTurnResult> {
       if (closeout) {
@@ -550,21 +636,46 @@ export function createTaskSession(options: TaskOptions) {
     async stop(): Promise<never> { return await stopSession(); },
     async close() {
       options.stopSignal?.removeEventListener('abort', interrupt);
-      const runtime = syncRuntime;
       try {
-        if (runtime) await runtime.memory.settled();
+        await workspace.destroy();
       } finally {
-        try {
-          await workspace.destroy();
-        } finally {
-          if (runtime) {
-            await runtime.storage.close();
-            if (runtime.preparedMemory && hasCompletedTurn) {
-              const merged = await mergeIsolatedPrMemory(runtime.preparedMemory).catch(error => {
-                trace.emit('pr_memory_merge_failed', { message: error instanceof Error ? error.message : String(error) });
-                return 0;
+        if (preparedMemory && hasCompletedTurn && sessionEntries.length > 0) {
+          try {
+            const committed = await commitPrMemorySession({
+              prepared: preparedMemory,
+              runId: options.runId,
+              entries: sessionEntries,
+              projector,
+            });
+            if (committed.committed) {
+              trace.emit('pr_memory_committed', {
+                thread: preparedMemory.threadId,
+                isolation: preparedMemory.isolation,
+                generation: committed.generation,
+                commit_seq: committed.commitSeq,
+                history_version: committed.newHistoryVersion,
+                committed_messages: committed.messageCount,
               });
-              if (merged > 0) trace.emit('pr_memory_merged', { thread: runtime.preparedMemory.threadId, merged_messages: merged });
+              if (isolatedMemory) {
+                trace.emit('pr_memory_merged', {
+                  thread: preparedMemory.threadId,
+                  merged_messages: committed.messageCount,
+                });
+              }
+            } else if (committed.reason === 'generation_mismatch') {
+              trace.emit('pr_memory_commit_skipped', {
+                thread: preparedMemory.threadId,
+                reason: committed.reason,
+              });
+            }
+          } catch (error) {
+            trace.emit('pr_memory_commit_failed', {
+              message: error instanceof Error ? error.message : String(error),
+            });
+            if (isolatedMemory) {
+              trace.emit('pr_memory_merge_failed', {
+                message: error instanceof Error ? error.message : String(error),
+              });
             }
           }
         }

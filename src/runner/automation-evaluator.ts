@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { patchpawPaths } from '../config/paths.ts';
-import { openPreparedControlPlaneDb, type ControlPlaneDb } from '../control-plane/db.ts';
+import { openControlPlaneDb, openPreparedControlPlaneDb, type ControlPlaneDb } from '../control-plane/db.ts';
 import { getCommand } from '../control-plane/commands.ts';
 import { getRepositoryByName } from '../control-plane/repositories.ts';
 import { getWorkflowRule, listEnabledWorkflowRules } from '../control-plane/workflows.ts';
+import { resolveGithubActorTier } from '../db/auth-store.ts';
+import { hasConfiguredDatabaseUrl } from '../db/pool.ts';
 import type { Command, WorkflowRule, WorkflowTriggerType } from '../control-plane/types.ts';
 import type { GitHubPullRequestDetails, GitHubReader } from '../github/client.ts';
 import type {
@@ -89,9 +90,8 @@ function buildTriggerSummary(
 
 async function openControlPlaneForEvaluation(root: string, provided?: ControlPlaneDb): Promise<{ db?: ControlPlaneDb; owns: boolean }> {
   if (provided) return { db: provided, owns: false };
-  const dbPath = patchpawPaths(root).controlPlaneDb;
-  if (!existsSync(dbPath)) return { db: undefined, owns: false };
   try {
+    if (hasConfiguredDatabaseUrl()) return { db: await openControlPlaneDb(root), owns: true };
     return { db: await openPreparedControlPlaneDb(root), owns: true };
   } catch {
     return { db: undefined, owns: false };
@@ -268,8 +268,10 @@ async function expandAutomationEvent(
           pr_title: payload.title,
           pr_html_url: payload.html_url,
           pr_author: payload.author_login,
+          pr_author_id: payload.author_id,
+          sender_id: payload.sender_id,
           base_ref: payload.base_ref,
-        },
+        } as AutomationTriggerContext,
         now,
       });
     }
@@ -319,7 +321,8 @@ async function expandAutomationEvent(
             source_reason: 'check_suite_failed',
             check_suite_id: payload.check_suite_id,
             check_conclusion: payload.conclusion,
-          },
+            sender_id: payload.sender_id,
+          } as AutomationTriggerContext,
           now,
         });
       }
@@ -372,8 +375,9 @@ async function expandAutomationEvent(
             pr_title: pr.title,
             pr_html_url: pr.html_url,
             pr_author: pr.author.login,
+            sender_id: payload.sender_id,
             base_ref: pr.base.ref,
-          },
+          } as AutomationTriggerContext,
           now,
         });
       }
@@ -507,6 +511,24 @@ async function evaluatePendingTrigger(
   if (rule.filters.requireLabels.length > 0 && !labelsIntersect(pr.labels, rule.filters.requireLabels)) {
     await store.markAutomationTriggerSkipped(trigger.trigger_id, 'label_not_matched', { headSha: pr.head.sha, baseSha: pr.base.sha }, now);
     return;
+  }
+
+  const triggerContextMeta = trigger.context as AutomationTriggerContext & { pr_author_id?: string | null; sender_id?: string | null };
+  const prAuthorWithId = pr.author as { login: string; type: string; id?: string | number | null };
+  const actorId = prAuthorWithId.id !== undefined && prAuthorWithId.id !== null
+    ? String(prAuthorWithId.id)
+    : (prFallback?.author_id ?? triggerContextMeta.pr_author_id ?? triggerContextMeta.sender_id ?? null);
+  const resolvedActor = actorId ? await resolveGithubActorTier(db, rule.repositoryId, actorId) : undefined;
+  if (resolvedActor?.record?.tier === 'blocked') {
+    await store.markAutomationTriggerSkipped(trigger.trigger_id, 'actor_blocked', { headSha: pr.head.sha, baseSha: pr.base.sha }, now);
+    return;
+  }
+  if (command.permission !== 'read_only') {
+    const isWhitelistedWriter = resolvedActor?.record?.tier === 'lv1' || resolvedActor?.record?.tier === 'lv2';
+    if (!actorId || !isWhitelistedWriter) {
+      await store.markAutomationTriggerSkipped(trigger.trigger_id, 'actor_not_authorized', { headSha: pr.head.sha, baseSha: pr.base.sha }, now);
+      return;
+    }
   }
 
   const headRepoName = pr.head.repo?.full_name?.toLowerCase() ?? null;

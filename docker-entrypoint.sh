@@ -12,7 +12,7 @@ is_patchpaw_server_start() {
     && [ "$4" = "src/index.ts" ]
 }
 
-if is_patchpaw_server_start "$@" && [ -f "$control_plane_db" ]; then
+if is_patchpaw_server_start "$@" && { [ -f "$control_plane_db" ] || [ -n "${DATABASE_URL:-}" ]; }; then
   echo "PatchPaw: applying versioned builtin asset migrations"
   if ! node --import tsx /app/scripts/migrate-builtin-assets.ts --apply; then
     echo "PatchPaw: versioned builtin asset migration failed; refusing to start the PatchPaw service." >&2

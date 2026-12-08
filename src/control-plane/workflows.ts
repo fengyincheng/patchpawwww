@@ -1,15 +1,5 @@
-import type { Row } from '@libsql/client';
-import {
-  ControlPlaneDb,
-  booleanValue,
-  isoNow,
-  jsonValue,
-  numberValue,
-  textValue,
-  type ControlPlaneExecutor,
-  type ControlPlaneTransaction,
-} from './db.ts';
-import { assertExpectedRevision, ControlPlaneError, invalid, isSqliteConstraint, notFound } from './errors.ts';
+import { ControlPlaneDb, isoNow, type ControlPlaneTransaction } from './db.ts';
+import { assertExpectedRevision, ControlPlaneError, invalid, isDbConstraint, notFound } from './errors.ts';
 import { bumpRepository, contentDigest, createId, findMarker, normalizeAssetSlug, putMarker } from './common.ts';
 import { requireRepository } from './repositories.ts';
 import {
@@ -188,58 +178,20 @@ export function normalizeWorkflowGuardrails(
   };
 }
 
-function workflowRuleFromRow(row: Row): WorkflowRule {
-  const rawFilters = jsonValue<Partial<WorkflowRuleFilters>>(row, 'filters_json', {});
-  const rawGuardrails = jsonValue<Partial<WorkflowRuleGuardrails>>(row, 'guardrails_json', {});
-  const defaults = defaultWorkflowFilters();
-  return {
-    id: textValue(row, 'id'),
-    repositoryId: textValue(row, 'repository_id'),
-    slug: textValue(row, 'slug'),
-    displayName: textValue(row, 'display_name'),
-    description: textValue(row, 'description'),
-    triggerType: textValue(row, 'trigger_type') as WorkflowTriggerType,
-    commandId: textValue(row, 'command_id'),
-    enabled: booleanValue(row, 'enabled'),
-    filters: {
-      ignoreDraft: rawFilters.ignoreDraft ?? defaults.ignoreDraft,
-      ignoreBotAuthors: rawFilters.ignoreBotAuthors ?? defaults.ignoreBotAuthors,
-      excludeAuthors: Array.isArray(rawFilters.excludeAuthors) ? rawFilters.excludeAuthors : [],
-      baseBranches: Array.isArray(rawFilters.baseBranches) ? rawFilters.baseBranches : [],
-      requireLabels: Array.isArray(rawFilters.requireLabels) ? rawFilters.requireLabels : [],
-      excludeLabels: Array.isArray(rawFilters.excludeLabels) ? rawFilters.excludeLabels : [],
-      allowForkPr: rawFilters.allowForkPr ?? false,
-    },
-    guardrails: {
-      maxRunsPerPr: rawGuardrails.maxRunsPerPr === undefined ? null : rawGuardrails.maxRunsPerPr,
-      cooldownSeconds: typeof rawGuardrails.cooldownSeconds === 'number' ? rawGuardrails.cooldownSeconds : 60,
-      triggerOnBotPush: Boolean(rawGuardrails.triggerOnBotPush),
-    },
-    revision: numberValue(row, 'revision'),
-    createdAt: textValue(row, 'created_at'),
-    updatedAt: textValue(row, 'updated_at'),
-  };
-}
-
 async function validateCommandForWorkflow(
-  executor: ControlPlaneExecutor | ControlPlaneTransaction,
+  executor: ControlPlaneDb | ControlPlaneTransaction,
   repositoryId: string,
   commandId: string,
   enabled: boolean,
 ): Promise<{ id: string; permission: Permission; enabled: boolean }> {
-  const result = await executor.execute(
-    'SELECT id, repository_id, permission, enabled FROM commands WHERE id = :id',
-    { id: commandId },
-  );
-  const row = result.rows[0];
-  if (!row || String(row.repository_id) !== repositoryId) {
+  const command = await executor.data.getCommand(commandId);
+  if (!command || command.repositoryId !== repositoryId) {
     throw new ControlPlaneError('invalid_configuration', `Workflow rule must bind a command belonging to this repository: ${commandId}`, 'command_id');
   }
-  const commandEnabled = Number(row.enabled) === 1;
-  if (enabled && !commandEnabled) {
+  if (enabled && !command.enabled) {
     throw new ControlPlaneError('required_binding', `Cannot enable a workflow rule bound to a disabled command: ${commandId}`, 'command_id');
   }
-  return { id: String(row.id), permission: String(row.permission) as Permission, enabled: commandEnabled };
+  return { id: command.id, permission: command.permission, enabled: command.enabled };
 }
 
 export async function seedDefaultWorkflowRulesInTransaction(
@@ -251,44 +203,34 @@ export async function seedDefaultWorkflowRulesInTransaction(
   let createdAny = false;
   for (const spec of BUILTIN_WORKFLOW_RULE_SPECS) {
     const seedKey = `workflow-rule:${spec.slug}`;
-    const existing = await transaction.execute(
-      'SELECT id FROM workflow_rules WHERE repository_id = :repository_id AND slug = :slug',
-      { repository_id: repository.id, slug: spec.slug },
-    );
-    if (existing.rows[0]) {
-      ruleIds.push(String(existing.rows[0].id));
+    const existing = await transaction.data.getWorkflowRuleBySlug(repository.id, spec.slug);
+    if (existing) {
+      ruleIds.push(existing.id);
       continue;
     }
     const marker = await findMarker(transaction, repository.id, seedKey);
     if (marker?.state === 'tombstone' || marker?.state === 'disabled' || marker?.state === 'override') continue;
-    const commandRow = await transaction.execute(
-      'SELECT id FROM commands WHERE repository_id = :repository_id AND slash_name = :slash_name',
-      { repository_id: repository.id, slash_name: spec.commandSlashName },
-    );
-    if (!commandRow.rows[0]) continue;
-    const commandId = String(commandRow.rows[0].id);
+    const command = await transaction.data.getCommandByName(repository.id, spec.commandSlashName);
+    if (!command) continue;
     const now = isoNow();
     const id = createId();
     const filtersJson = JSON.stringify(spec.filters);
     const guardrailsJson = JSON.stringify(spec.guardrails);
-    await transaction.execute(
-      `INSERT INTO workflow_rules(
-        id, repository_id, slug, display_name, description, trigger_type, command_id, enabled, filters_json, guardrails_json, revision, created_at, updated_at
-      ) VALUES (:id, :repository_id, :slug, :display_name, :description, :trigger_type, :command_id, 0, :filters_json, :guardrails_json, 1, :created_at, :updated_at)`,
-      {
-        id,
-        repository_id: repository.id,
-        slug: spec.slug,
-        display_name: spec.displayName,
-        description: spec.description,
-        trigger_type: spec.triggerType,
-        command_id: commandId,
-        filters_json: filtersJson,
-        guardrails_json: guardrailsJson,
-        created_at: now,
-        updated_at: now,
-      },
-    );
+    await transaction.data.insertWorkflowRule({
+      id,
+      repositoryId: repository.id,
+      slug: spec.slug,
+      displayName: spec.displayName,
+      description: spec.description,
+      triggerType: spec.triggerType,
+      commandId: command.id,
+      enabled: false,
+      filters: structuredClone(spec.filters),
+      guardrails: structuredClone(spec.guardrails),
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
     await putMarker(transaction, {
       repositoryId: repository.id,
       seedKey,
@@ -313,31 +255,20 @@ export async function ensureSeededWorkflowRulesForRepository(db: ControlPlaneDb,
 }
 
 export async function getWorkflowRule(db: ControlPlaneDb, id: string) {
-  const result = await db.execute('SELECT * FROM workflow_rules WHERE id = :id', { id });
-  return result.rows[0] ? workflowRuleFromRow(result.rows[0]) : undefined;
+  return db.data.getWorkflowRule(id);
 }
 
 export async function getWorkflowRuleBySlug(db: ControlPlaneDb, repositoryId: string, slug: string) {
-  const normalized = normalizeAssetSlug(slug);
-  const result = await db.execute(
-    'SELECT * FROM workflow_rules WHERE repository_id = :repository_id AND slug = :slug',
-    { repository_id: repositoryId, slug: normalized },
-  );
-  return result.rows[0] ? workflowRuleFromRow(result.rows[0]) : undefined;
+  return db.data.getWorkflowRuleBySlug(repositoryId, normalizeAssetSlug(slug));
 }
 
 export async function listWorkflowRules(db: ControlPlaneDb, repositoryId: string) {
   await requireRepository(db, repositoryId);
-  const result = await db.execute(
-    'SELECT * FROM workflow_rules WHERE repository_id = :repository_id ORDER BY slug',
-    { repository_id: repositoryId },
-  );
-  return result.rows.map(workflowRuleFromRow);
+  return db.data.listWorkflowRules(repositoryId);
 }
 
 export async function listAllWorkflowRules(db: ControlPlaneDb) {
-  const result = await db.execute('SELECT * FROM workflow_rules ORDER BY repository_id, slug');
-  return result.rows.map(workflowRuleFromRow);
+  return db.data.listAllWorkflowRules();
 }
 
 export async function listEnabledWorkflowRules(
@@ -345,16 +276,7 @@ export async function listEnabledWorkflowRules(
   repositoryId: string,
   triggerType?: WorkflowTriggerType,
 ) {
-  const result = triggerType
-    ? await db.execute(
-      'SELECT * FROM workflow_rules WHERE repository_id = :repository_id AND trigger_type = :trigger_type AND enabled = 1 ORDER BY created_at, slug',
-      { repository_id: repositoryId, trigger_type: triggerType },
-    )
-    : await db.execute(
-      'SELECT * FROM workflow_rules WHERE repository_id = :repository_id AND enabled = 1 ORDER BY created_at, slug',
-      { repository_id: repositoryId },
-    );
-  return result.rows.map(workflowRuleFromRow);
+  return db.data.listEnabledWorkflowRules(repositoryId, triggerType);
 }
 
 export async function createWorkflowRule(db: ControlPlaneDb, input: WorkflowRuleInput): Promise<WorkflowRule> {
@@ -371,25 +293,21 @@ export async function createWorkflowRule(db: ControlPlaneDb, input: WorkflowRule
       const command = await validateCommandForWorkflow(transaction, input.repositoryId, input.commandId, enabled);
       const filters = normalizeWorkflowFilters(input.filters, triggerType);
       const guardrails = normalizeWorkflowGuardrails(input.guardrails, command.permission);
-      await transaction.execute(
-        `INSERT INTO workflow_rules(
-          id, repository_id, slug, display_name, description, trigger_type, command_id, enabled, filters_json, guardrails_json, revision, created_at, updated_at
-        ) VALUES (:id, :repository_id, :slug, :display_name, :description, :trigger_type, :command_id, :enabled, :filters_json, :guardrails_json, 1, :created_at, :updated_at)`,
-        {
-          id,
-          repository_id: input.repositoryId,
-          slug,
-          display_name: displayName,
-          description,
-          trigger_type: triggerType,
-          command_id: input.commandId,
-          enabled: enabled ? 1 : 0,
-          filters_json: JSON.stringify(filters),
-          guardrails_json: JSON.stringify(guardrails),
-          created_at: now,
-          updated_at: now,
-        },
-      );
+      await transaction.data.insertWorkflowRule({
+        id,
+        repositoryId: input.repositoryId,
+        slug,
+        displayName,
+        description,
+        triggerType,
+        commandId: input.commandId,
+        enabled,
+        filters,
+        guardrails,
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
       await bumpRepository(transaction, input.repositoryId);
       await putMarker(transaction, {
         repositoryId: input.repositoryId,
@@ -402,7 +320,7 @@ export async function createWorkflowRule(db: ControlPlaneDb, input: WorkflowRule
       });
     });
   } catch (error) {
-    if (isSqliteConstraint(error)) throw new ControlPlaneError('slug_conflict', `Workflow rule already exists: ${slug}`, 'slug');
+    if (isDbConstraint(error)) throw new ControlPlaneError('slug_conflict', `Workflow rule already exists: ${slug}`, 'slug');
     throw error;
   }
   return (await getWorkflowRule(db, id))!;
@@ -416,9 +334,8 @@ export async function updateWorkflowRule(
 ): Promise<WorkflowRule> {
   try {
     return await db.transaction(async transaction => {
-      const result = await transaction.execute('SELECT * FROM workflow_rules WHERE id = :id', { id });
-      if (!result.rows[0]) notFound('WorkflowRule', id);
-      const current = workflowRuleFromRow(result.rows[0]);
+      const current = await transaction.data.getWorkflowRule(id);
+      if (!current) notFound('WorkflowRule', id);
       assertExpectedRevision(current.revision, options.expectedRevision, 'WorkflowRule');
       if (patch.repositoryId !== undefined && patch.repositoryId !== current.repositoryId) {
         throw new ControlPlaneError('invalid_configuration', 'A workflow rule cannot move between repositories.', 'repository_id');
@@ -432,33 +349,16 @@ export async function updateWorkflowRule(
       const nextGuardrails = normalizeWorkflowGuardrails(patch.guardrails, command.permission, current.guardrails);
       const nextDisplayName = patch.displayName?.trim() || current.displayName;
       const nextDescription = patch.description === undefined ? current.description : patch.description.trim();
-      const now = isoNow();
-      await transaction.execute(
-        `UPDATE workflow_rules SET
-          slug = :slug,
-          display_name = :display_name,
-          description = :description,
-          trigger_type = :trigger_type,
-          command_id = :command_id,
-          enabled = :enabled,
-          filters_json = :filters_json,
-          guardrails_json = :guardrails_json,
-          revision = revision + 1,
-          updated_at = :updated_at
-        WHERE id = :id`,
-        {
-          id,
-          slug: nextSlug,
-          display_name: nextDisplayName,
-          description: nextDescription,
-          trigger_type: nextTriggerType,
-          command_id: nextCommandId,
-          enabled: nextEnabled ? 1 : 0,
-          filters_json: JSON.stringify(nextFilters),
-          guardrails_json: JSON.stringify(nextGuardrails),
-          updated_at: now,
-        },
-      );
+      const updated = await transaction.data.updateWorkflowRule(id, {
+        slug: nextSlug,
+        displayName: nextDisplayName,
+        description: nextDescription,
+        triggerType: nextTriggerType,
+        commandId: nextCommandId,
+        enabled: nextEnabled,
+        filters: nextFilters,
+        guardrails: nextGuardrails,
+      }, isoNow());
       await bumpRepository(transaction, current.repositoryId);
       await putMarker(transaction, {
         repositoryId: current.repositoryId,
@@ -480,22 +380,20 @@ export async function updateWorkflowRule(
           state: 'tombstone',
         });
       }
-      const updated = await transaction.execute('SELECT * FROM workflow_rules WHERE id = :id', { id });
-      return workflowRuleFromRow(updated.rows[0]);
+      return updated!;
     });
   } catch (error) {
-    if (isSqliteConstraint(error)) throw new ControlPlaneError('slug_conflict', 'Workflow rule slug already exists in this repository.', 'slug');
+    if (isDbConstraint(error)) throw new ControlPlaneError('slug_conflict', 'Workflow rule slug already exists in this repository.', 'slug');
     throw error;
   }
 }
 
 export async function deleteWorkflowRule(db: ControlPlaneDb, id: string, options: ExpectedRevision = {}) {
   return db.transaction(async transaction => {
-    const result = await transaction.execute('SELECT * FROM workflow_rules WHERE id = :id', { id });
-    if (!result.rows[0]) notFound('WorkflowRule', id);
-    const current = workflowRuleFromRow(result.rows[0]);
+    const current = await transaction.data.getWorkflowRule(id);
+    if (!current) notFound('WorkflowRule', id);
     assertExpectedRevision(current.revision, options.expectedRevision, 'WorkflowRule');
-    await transaction.execute('DELETE FROM workflow_rules WHERE id = :id', { id });
+    await transaction.data.deleteWorkflowRule(id);
     await bumpRepository(transaction, current.repositoryId);
     await putMarker(transaction, {
       repositoryId: current.repositoryId,

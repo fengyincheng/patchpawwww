@@ -5,7 +5,7 @@ import { inspectPrLock } from './pr-lock.ts';
 import { readPaused } from './resume.ts';
 import { readHumanReplies } from './human-feedback.ts';
 import { disposeWorkspacePath, isDisposableViewspace, runWorkspacePath } from '../workspace/repo-store.ts';
-import { prMemoryPath } from '../harness/pr-memory.ts';
+import { prMemoryPath, prThreadId, resolvePrMemoryStore } from '../harness/pr-memory.ts';
 import { snapshotPRDir } from '../github/snapshot.ts';
 import { cancelOutboundDelivery, deliverImmediately, enqueueAndDeliverComment, enqueueCommentDelivery, finalizeDelivery, listOutbound, type OutboundConnection, type StoredItem } from './outbound.ts';
 import { closeCommunicationStore, openCommunicationStore } from './communication-store.ts';
@@ -259,7 +259,11 @@ export async function runClose(config: { root: string; snapshotRoot: string; leg
     // No PR-scoped refs exist in the P0 repo-store (exact-SHA fetches only); the step remains
     // explicit so a future refs/patchpaw/pr/<n>/… design has a sequenced home.
     ['refs', async () => {}],
-    ['memory', async () => { for (const suffix of ['', '-wal', '-shm']) await removeMemoryFile(`${memoryFile}${suffix}`); }],
+    ['memory', async () => {
+      const store = resolvePrMemoryStore({ root: patchpawPaths(config.root).memory });
+      await store.hardDeletePrMemory(prThreadId(repo, number));
+      for (const suffix of ['', '-wal', '-shm']) await removeMemoryFile(`${memoryFile}${suffix}`);
+    }],
     ['runs', async () => { for (const run of journal.run_ids) await rm(join(patchpawPaths(config.root).runs, run), { recursive: true, force: true }); }],
     ['approval_plans', async () => { await rm(approvalPlanDirectory(path), { recursive: true, force: true }); }],
     ['proposals', async () => { await rm(conflictProposalDirectory(path), { recursive: true, force: true }); }],

@@ -8,6 +8,9 @@ import { GitLabAdapter } from './scm/gitlab/adapter.ts';
 import type { ScmConnection } from './scm/types.ts';
 import { listScmConnections, openControlPlaneDb } from './control-plane/index.ts';
 import { SecretStore } from './control-plane/secrets.ts';
+import { closeAllPgPools, ensurePgSchema, getSharedPgPool } from './db/index.ts';
+import { MemoryOutboxWorker } from './harness/memory/compaction.ts';
+import { resolvePrMemoryStore } from './harness/pr-memory.ts';
 
 type GitLabRuntimeConnection = { id: string; instanceUrl: string; projectIds: string[]; token?: string; webhookMode: 'secret' | 'signing'; webhookSecret?: string; botUserId?: string; botLogin?: string; connection: ScmConnection };
 
@@ -33,9 +36,23 @@ async function loadGitLabConnections(config: ReturnType<typeof loadConfig>): Pro
 }
 
 let communication: ReturnType<typeof startCommunicationScheduler> | undefined;
+let memoryOutboxWorker: MemoryOutboxWorker | undefined;
 try {
   const config = loadConfig();
   const runtimeHome = config.runtimeHome;
+  await ensurePgSchema(getSharedPgPool(config.databaseUrl));
+  memoryOutboxWorker = new MemoryOutboxWorker({
+    store: resolvePrMemoryStore({ root: runtimeHome }),
+    onError(error, job) {
+      console.error(JSON.stringify({
+        status: 'memory_outbox_job_failed',
+        job_id: job.id,
+        job_type: job.jobType,
+        message: error instanceof Error ? error.message : String(error),
+      }));
+    },
+  });
+  memoryOutboxWorker.start();
   const github = config.githubConfigured ? createGitHub(config) : undefined;
   const configuredGitLabConnections = await loadGitLabConnections(config);
   const gitlabAdapters = new Map<string, GitLabAdapter>();
@@ -84,10 +101,16 @@ try {
     comment => dispatchHumanReply(runtimeHome, comment, projectRoot, { botLogin: config.botLogin, appSlug: config.appSlug }));
   await app.listen({ host: config.listenHost, port: config.port });
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-    process.once(signal, () => { communication?.stop(); void app.close(); });
+    process.once(signal, () => {
+      memoryOutboxWorker?.stop();
+      communication?.stop();
+      void app.close().finally(() => closeAllPgPools());
+    });
   }
 } catch (error) {
+  memoryOutboxWorker?.stop();
   communication?.stop();
+  await closeAllPgPools().catch(() => {});
   // Avoid dumping SDK/config objects containing credentials.
   console.error(JSON.stringify({ status: 'startup_failed', code: (error as NodeJS.ErrnoException).code ?? 'CONFIG_OR_STARTUP' }));
   process.exitCode = 1;

@@ -8,6 +8,7 @@ import {
   bootstrapControlPlane,
   createCommand,
   createPrompt,
+  createRepositoryActorPermission,
   createWorkflowRule,
   deleteCommand,
   deleteWorkflowRule,
@@ -306,6 +307,8 @@ test('P1 CI failure & merge conflict back-check handle fork block, bot push anti
   const repo = report.repositories[0];
   const db = await openControlPlaneDb(root);
   t.after(() => db.close());
+  await createRepositoryActorPermission(db, repo.id, { githubUserId: '201', loginCached: 'dev', tier: 'lv2' });
+  await createRepositoryActorPermission(db, repo.id, { githubUserId: '202', loginCached: 'contributor', tier: 'lv1' });
   const rules = await listWorkflowRules(db, repo.id);
   const autoCi = rules.find(rule => rule.slug === 'auto-ci')!;
   const autoConflict = rules.find(rule => rule.slug === 'auto-conflict')!;
@@ -323,7 +326,7 @@ test('P1 CI failure & merge conflict back-check handle fork block, bot push anti
       mergeable: true,
       mergeable_state: 'clean',
       labels: [],
-      author: { login: 'contributor', type: 'User' },
+      author: { id: '202', login: 'contributor', type: 'User' },
       base: { ref: 'main', sha: SHA_BASE_1, repo: { id: 200, full_name: 'acme/core' } },
       head: { ref: 'fork-branch', sha: SHA_HEAD_1, repo: { full_name: 'stranger/core' } },
     })],
@@ -340,7 +343,7 @@ test('P1 CI failure & merge conflict back-check handle fork block, bot push anti
         mergeable: computed ? false : null,
         mergeable_state: computed ? 'dirty' : 'unknown',
         labels: [],
-        author: { login: 'dev', type: 'User' },
+        author: { id: '201', login: 'dev', type: 'User' },
         base: { ref: 'main', sha: SHA_BASE_2, repo: { id: 200, full_name: 'acme/core' } },
         head: { ref: 'feat/conflict', sha: SHA_HEAD_1, repo: { full_name: 'acme/core' } },
       };
@@ -354,7 +357,7 @@ test('P1 CI failure & merge conflict back-check handle fork block, bot push anti
       mergeable: true,
       mergeable_state: 'clean',
       labels: [],
-      author: { login: 'dev', type: 'User' },
+      author: { id: '201', login: 'dev', type: 'User' },
       base: { ref: 'main', sha: SHA_BASE_2, repo: { id: 200, full_name: 'acme/core' } },
       head: { ref: 'feat/clean', sha: SHA_HEAD_2, repo: { full_name: 'acme/core' } },
     })],
@@ -367,7 +370,7 @@ test('P1 CI failure & merge conflict back-check handle fork block, bot push anti
       mergeable: true,
       mergeable_state: 'clean',
       labels: [],
-      author: { login: 'dev', type: 'User' },
+      author: { id: '201', login: 'dev', type: 'User' },
       base: { ref: 'main', sha: SHA_BASE_1, repo: { id: 200, full_name: 'acme/core' } },
       head: { ref: 'feat/bot-fix', sha: SHA_HEAD_3, repo: { full_name: 'acme/core' } },
     })],
@@ -803,6 +806,7 @@ test('P1 ci_failed allows cross-task handoff after /conflict push while still bl
   const repo = report.repositories[0];
   const db = await openControlPlaneDb(root);
   t.after(() => db.close());
+  await createRepositoryActorPermission(db, repo.id, { githubUserId: '501', loginCached: 'dev', tier: 'lv1' });
   const rules = await listWorkflowRules(db, repo.id);
   const autoCi = rules.find(rule => rule.slug === 'auto-ci')!;
   await updateWorkflowRule(db, autoCi.id, { enabled: true }, { expectedRevision: autoCi.revision });
@@ -856,7 +860,7 @@ test('P1 ci_failed allows cross-task handoff after /conflict push while still bl
           mergeable: true,
           mergeable_state: 'unstable',
           labels: [],
-          author: { login: 'dev', type: 'User' },
+          author: { id: '501', login: 'dev', type: 'User' },
           base: { ref: 'main', sha: SHA_BASE_1, repo: { id: 500, full_name: 'acme/handoff' } },
           head: { ref: `feat/${number}`, sha: number === 51 ? SHA_HEAD_1 : SHA_HEAD_2, repo: { full_name: 'acme/handoff' } },
         },

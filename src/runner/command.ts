@@ -62,6 +62,17 @@ export async function parsePRIntent(db: ControlPlaneDb, repositoryId: string, bo
     executionType: command.executionType, permission: command.permission };
 }
 
+export type GitHubRequestedAction =
+  | { kind: 'conversation' }
+  | { kind: 'command'; permission: 'read_only' | 'read_write' | 'read_write_approval' }
+  | { kind: 'control'; control: ReservedControl };
+
+export function requestedActionForIntent(intent: ParsedIntent): GitHubRequestedAction {
+  if (intent.kind === 'conversation') return { kind: 'conversation' };
+  if (intent.kind === 'control') return { kind: 'control', control: intent.control };
+  return { kind: 'command', permission: intent.permission };
+}
+
 // Only a command immediately following the bot mention is executable. Code blocks,
 // quotations and ordinary discussion of a command are not task requests.
 export function parsePRTask(body: string, botLogin: string): PRTask {

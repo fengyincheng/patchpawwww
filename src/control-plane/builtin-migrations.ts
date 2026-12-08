@@ -1,24 +1,10 @@
-import { ControlPlaneDb, isoNow, numberValue, textValue, type ControlPlaneTransaction } from './db.ts';
+import { ControlPlaneDb, isoNow, type ControlPlaneTransaction } from './db.ts';
 import { ControlPlaneError } from './errors.ts';
-import { bumpRepository, contentDigest, createId, findMarker, putMarker, repositoryFromRow } from './common.ts';
-import { promptFromRow } from './prompts.ts';
+import { bumpRepository, contentDigest, createId, findMarker, putMarker } from './common.ts';
 import { builtinPromptByRole, builtinPromptBySlug, type BuiltinPromptDefinition } from './builtin-prompts.ts';
 import { loadOperationSource } from '../operation/load.ts';
 import type { Permission, PromptAsset } from './types.ts';
 
-/**
- * Versioned builtin-asset migrations.
- *
- * These are not schema migrations and not Prompt content sync. A migration here
- * means: "this PatchPaw version introduces a system-known builtin asset or
- * contract that older runtime databases do not have." The contract is narrow:
- *
- * - it never rewrites operator-owned (`override`) content;
- * - it never re-enables a `disabled` asset;
- * - it never resurrects a `tombstone`;
- * - it is idempotent and safe to run automatically during deploy;
- * - it records what it did so an operator can audit a deploy.
- */
 export type BuiltinAssetAction =
   | 'created'
   | 'already_present'
@@ -51,11 +37,8 @@ export interface BuiltinAssetMigrationReport {
 }
 
 export interface BuiltinAssetMigrationOptions {
-  /** Directory containing the `operation/*.md` seed files. Defaults to the repository operation root. */
   operationRoot?: string;
-  /** Restrict execution to specific migration ids. Used by tooling and tests. */
   only?: readonly string[];
-  /** Re-run an already-recorded migration and refresh its report. */
   force?: boolean;
 }
 
@@ -69,11 +52,6 @@ interface BuiltinAssetMigration {
   apply(transaction: ControlPlaneTransaction, context: BuiltinMigrationContext): Promise<BuiltinMigrationAction[]>;
 }
 
-/**
- * These are exact source versions that PatchPaw itself shipped before the
- * opaque-output lifecycle. They are identity evidence, not Prompt semantics:
- * unknown content is always treated as operator-owned and is never rewritten.
- */
 export const KNOWN_LEGACY_BUILTIN_CONTENT_DIGESTS: Readonly<Record<string, readonly string[]>> = {
   review: [
     '1ccaf4590c4a4913d2e95393f71985be4e76b0965b19d992bf274c3578fec559',
@@ -101,21 +79,9 @@ const OPAQUE_OUTPUT_PROMPT_KEYS = [
 type BuiltinCommandName = 'review' | 'ci' | 'conflict';
 type LayoutBindingKind = 'main' | 'common' | 'auxiliary';
 
-interface CommandLayoutBinding {
-  role: string;
-  bindingKind: LayoutBindingKind;
-}
-
-interface CommandLayoutVariant {
-  id: string;
-  permission: Permission | 'any';
-  bindings: readonly CommandLayoutBinding[];
-}
-
-interface BuiltinCommandLayout {
-  current: (permission: string) => CommandLayoutVariant;
-  historical: readonly CommandLayoutVariant[];
-}
+interface CommandLayoutBinding { role: string; bindingKind: LayoutBindingKind; }
+interface CommandLayoutVariant { id: string; permission: Permission | 'any'; bindings: readonly CommandLayoutBinding[]; }
+interface BuiltinCommandLayout { current: (permission: string) => CommandLayoutVariant; historical: readonly CommandLayoutVariant[]; }
 
 const binding = (role: string, bindingKind: LayoutBindingKind): CommandLayoutBinding => ({ role, bindingKind });
 
@@ -124,13 +90,6 @@ function currentPermission(value: string): Permission {
   return 'read_write';
 }
 
-/**
- * Command composition is versioned data, not an anonymous role array. The
- * historical variants explicitly preserve both deployed approval-aware tails:
- * `shared → plan-mode` from older bootstrap and `plan-mode → shared` after the
- * v1 migration. Current layouts put every auxiliary Prompt before the common
- * `shared` Prompt just like fresh bootstrap does.
- */
 const BUILTIN_COMMAND_LAYOUTS: Record<BuiltinCommandName, BuiltinCommandLayout> = {
   review: {
     current: permission => ({
@@ -217,38 +176,28 @@ async function sourceContent(definition: BuiltinPromptDefinition, operationRoot:
 }
 
 async function promptBySlug(transaction: ControlPlaneTransaction, scope: PromptAsset['scope'], repositoryId: string | null, slug: string) {
-  const result = scope === 'public'
-    ? await transaction.execute(`SELECT * FROM prompt_assets WHERE scope = 'public' AND repository_id IS NULL AND slug = :slug`, { slug })
-    : await transaction.execute(`SELECT * FROM prompt_assets WHERE scope = 'repository' AND repository_id = :repository_id AND slug = :slug`, { repository_id: repositoryId, slug });
-  return result.rows[0] ? promptFromRow(result.rows[0]) : undefined;
+  return transaction.data.findPromptBySlug(scope, repositoryId, slug);
 }
 
 async function activePromptWithRole(transaction: ControlPlaneTransaction, scope: PromptAsset['scope'], repositoryId: string | null, role: string) {
-  const result = scope === 'public'
-    ? await transaction.execute(`SELECT * FROM prompt_assets WHERE scope = 'public' AND repository_id IS NULL AND role = :role AND enabled = 1`, { role })
-    : await transaction.execute(`SELECT * FROM prompt_assets WHERE scope = 'repository' AND repository_id = :repository_id AND role = :role AND enabled = 1`, { repository_id: repositoryId, role });
-  return result.rows[0] ? promptFromRow(result.rows[0]) : undefined;
+  return transaction.data.findActivePromptByRole(scope, repositoryId, role);
 }
 
 async function insertPublicPrompt(transaction: ControlPlaneTransaction, definition: BuiltinPromptDefinition, content: string) {
   const now = isoNow();
   const id = createId();
-  await transaction.execute(`INSERT INTO prompt_assets(
-    id, scope, repository_id, slug, title, role, content, enabled, revision, source_public_id, source_public_revision, created_at, updated_at
-  ) VALUES (:id, 'public', NULL, :slug, :title, :role, :content, 1, 1, NULL, NULL, :created_at, :updated_at)`, {
-    id, slug: definition.slug, title: definition.slug, role: definition.role, content, created_at: now, updated_at: now,
+  const asset: PromptAsset = {
+    id, scope: 'public', repositoryId: null, slug: definition.slug, title: definition.slug, role: definition.role,
+    content, enabled: true, revision: 1, sourcePublicId: null, sourcePublicRevision: null, createdAt: now, updatedAt: now,
+  };
+  await transaction.data.insertPrompt(asset);
+  await putMarker(transaction, {
+    repositoryId: null, seedKey: `public-prompt:${definition.slug}`, resourceKind: 'prompt', resourceId: id,
+    sourceDigest: contentDigest(content), sourceRevision: 1, state: 'seeded',
   });
-  await putMarker(transaction, { repositoryId: null, seedKey: `public-prompt:${definition.slug}`, resourceKind: 'prompt', resourceId: id,
-    sourceDigest: contentDigest(content), sourceRevision: 1, state: 'seeded' });
-  return { id, scope: 'public' as const, repositoryId: null, slug: definition.slug, title: definition.slug, role: definition.role,
-    content, enabled: true, revision: 1, sourcePublicId: null, sourcePublicRevision: null, createdAt: now, updatedAt: now } satisfies PromptAsset;
+  return asset;
 }
 
-/**
- * Ensure the public builtin Prompt exists under the ownership marker contract.
- * Returns the usable asset, or `undefined` when the operator intentionally made
- * it unavailable (disabled/tombstone). Throws on a contradictory identity.
- */
 async function ensurePublicBuiltinPrompt(
   transaction: ControlPlaneTransaction,
   definition: BuiltinPromptDefinition,
@@ -263,14 +212,8 @@ async function ensurePublicBuiltinPrompt(
 
   if (asset) {
     if (!marker) builtinConflict(`Public Prompt "${definition.slug}" exists without an ownership marker; refusing to adopt it.`);
-    if (marker.resourceId && marker.resourceId !== asset.id) {
-      builtinConflict(`Public Prompt "${definition.slug}" marker points at a different asset; refusing to overwrite.`);
-    }
-    // Respecting ownership preserves content, not a broken identity. A runtime
-    // role is only usable when the asset still matches the registered identity.
-    if (asset.role !== definition.role) {
-      builtinConflict(`Public Prompt "${definition.slug}" has role "${asset.role ?? 'null'}"; expected "${definition.role}".`);
-    }
+    if (marker.resourceId && marker.resourceId !== asset.id) builtinConflict(`Public Prompt "${definition.slug}" marker points at a different asset; refusing to overwrite.`);
+    if (asset.role !== definition.role) builtinConflict(`Public Prompt "${definition.slug}" has role "${asset.role ?? 'null'}"; expected "${definition.role}".`);
     if (!asset.enabled || marker.state === 'disabled') { record('preserved_disabled'); return undefined; }
     if (marker.state === 'tombstone') { record('preserved_tombstone'); return undefined; }
     if (marker.state === 'override') { record('preserved_override'); return asset; }
@@ -303,12 +246,8 @@ async function ensureRepositoryPlanModeCopy(
 
   if (asset) {
     if (!marker) builtinConflict(`Repository Prompt "${definition.slug}" exists without an ownership marker; refusing to adopt it.`);
-    if (marker.resourceId && marker.resourceId !== asset.id) {
-      builtinConflict(`Repository Prompt "${definition.slug}" marker points at a different asset; refusing to overwrite.`);
-    }
-    if (asset.role !== definition.role) {
-      builtinConflict(`Repository Prompt "${definition.slug}" has role "${asset.role ?? 'null'}"; expected "${definition.role}".`);
-    }
+    if (marker.resourceId && marker.resourceId !== asset.id) builtinConflict(`Repository Prompt "${definition.slug}" marker points at a different asset; refusing to overwrite.`);
+    if (asset.role !== definition.role) builtinConflict(`Repository Prompt "${definition.slug}" has role "${asset.role ?? 'null'}"; expected "${definition.role}".`);
     if (!asset.enabled || marker.state === 'disabled') { record('preserved_disabled'); return undefined; }
     if (marker.state === 'tombstone') { record('preserved_tombstone'); return undefined; }
     if (marker.state === 'override') { record('preserved_override'); return asset; }
@@ -324,25 +263,19 @@ async function ensureRepositoryPlanModeCopy(
 
   const now = isoNow();
   const id = createId();
-  await transaction.execute(`INSERT INTO prompt_assets(
-    id, scope, repository_id, slug, title, role, content, enabled, revision, source_public_id, source_public_revision, created_at, updated_at
-  ) VALUES (:id, 'repository', :repository_id, :slug, :title, :role, :content, 1, 1, :source_public_id, :source_public_revision, :created_at, :updated_at)`, {
-    id, repository_id: repositoryId, slug: definition.slug, title: publicAsset.title, role: definition.role, content: publicAsset.content,
-    source_public_id: publicAsset.id, source_public_revision: publicAsset.revision, created_at: now, updated_at: now,
+  const created: PromptAsset = {
+    id, scope: 'repository', repositoryId, slug: definition.slug, title: publicAsset.title, role: definition.role,
+    content: publicAsset.content, enabled: true, revision: 1, sourcePublicId: publicAsset.id, sourcePublicRevision: publicAsset.revision,
+    createdAt: now, updatedAt: now,
+  };
+  await transaction.data.insertPrompt(created);
+  await putMarker(transaction, {
+    repositoryId, seedKey: `prompt:${definition.slug}`, resourceKind: 'prompt', resourceId: id,
+    sourceDigest: contentDigest(publicAsset.content), sourceRevision: publicAsset.revision, state: 'seeded',
   });
-  await putMarker(transaction, { repositoryId, seedKey: `prompt:${definition.slug}`, resourceKind: 'prompt', resourceId: id,
-    sourceDigest: contentDigest(publicAsset.content), sourceRevision: publicAsset.revision, state: 'seeded' });
   await bumpRepository(transaction, repositoryId);
   record('created');
-  return { id, scope: 'repository' as const, repositoryId, slug: definition.slug, title: publicAsset.title, role: definition.role,
-    content: publicAsset.content, enabled: true, revision: 1, sourcePublicId: publicAsset.id, sourcePublicRevision: publicAsset.revision,
-    createdAt: now, updatedAt: now } satisfies PromptAsset;
-}
-
-async function repositoryPromptsBySlug(transaction: ControlPlaneTransaction, repositoryId: string, slug: string) {
-  const result = await transaction.execute(`SELECT * FROM prompt_assets
-    WHERE scope = 'repository' AND repository_id = :repository_id AND slug = :slug`, { repository_id: repositoryId, slug });
-  return result.rows.map(promptFromRow);
+  return created;
 }
 
 async function convergeKnownLegacyPrompt(
@@ -372,12 +305,12 @@ async function convergeKnownLegacyPrompt(
     return;
   }
 
-  await transaction.execute(`UPDATE prompt_assets SET content = :content, revision = revision + 1, updated_at = :updated_at WHERE id = :id`, {
-    id: asset.id, content, updated_at: isoNow(),
-  });
+  await transaction.data.updatePrompt(asset.id, { content }, isoNow());
   if (repositoryId) await bumpRepository(transaction, repositoryId);
-  await putMarker(transaction, { repositoryId, seedKey: repositoryId === null ? `public-prompt:${definition.slug}` : `prompt:${definition.slug}`,
-    resourceKind: 'prompt', resourceId: asset.id, sourceDigest: targetDigest, sourceRevision: marker.sourceRevision, state: marker.state });
+  await putMarker(transaction, {
+    repositoryId, seedKey: repositoryId === null ? `public-prompt:${definition.slug}` : `prompt:${definition.slug}`,
+    resourceKind: 'prompt', resourceId: asset.id, sourceDigest: targetDigest, sourceRevision: marker.sourceRevision, state: marker.state,
+  });
   record('converged_legacy', `${currentDigest} → ${targetDigest}`);
 }
 
@@ -405,32 +338,31 @@ async function convergeLegacyCommandLayout(
   actions: BuiltinMigrationAction[],
 ) {
   const layout = BUILTIN_COMMAND_LAYOUTS[commandName];
-  const commandResult = await transaction.execute(`SELECT id, permission, revision FROM commands
-    WHERE repository_id = :repository_id AND slash_name = :slash_name`, { repository_id: repositoryId, slash_name: commandName });
-  const command = commandResult.rows[0];
+  const command = await transaction.data.getCommandByName(repositoryId, commandName);
   if (!command) return;
-  const bindingResult = await transaction.execute(`SELECT b.prompt_asset_id AS asset_id, b.position,
-      b.enabled AS binding_enabled, b.binding_kind, p.slug, p.role, p.enabled AS asset_enabled
-    FROM command_prompts b JOIN prompt_assets p ON p.id = b.prompt_asset_id
-    WHERE b.command_id = :command_id ORDER BY b.position`, { command_id: String(command.id) });
-  const rows = bindingResult.rows.map(row => ({
-    assetId: String(row.asset_id), position: numberValue(row, 'position'), bindingEnabled: numberValue(row, 'binding_enabled') === 1,
-    bindingKind: textValue(row, 'binding_kind'), slug: textValue(row, 'slug'), role: textValue(row, 'role'), assetEnabled: numberValue(row, 'asset_enabled') === 1,
+  const bound = await transaction.data.loadCommandBoundAssets(command.id);
+  const rows = bound.prompts.map(b => ({
+    assetId: b.asset.id,
+    position: b.binding.position,
+    bindingEnabled: b.binding.enabled,
+    bindingKind: b.binding.bindingKind,
+    slug: b.asset.slug,
+    role: b.asset.role ?? '',
+    assetEnabled: b.asset.enabled,
   }));
-  const permission = textValue(command, 'permission');
   const legacyLayout = layout.historical.find(candidate =>
-    (candidate.permission === 'any' || candidate.permission === permission) && hasExactLayout(rows, candidate));
+    (candidate.permission === 'any' || candidate.permission === command.permission) && hasExactLayout(rows, candidate));
   if (!legacyLayout) return;
 
   const marker = await findMarker(transaction, repositoryId, `command:${commandName}`);
   if (!marker) builtinConflict(`Built-in /${commandName} has no ownership marker; refusing to rewrite its Prompt bindings.`);
-  if (marker.resourceId && marker.resourceId !== String(command.id)) builtinConflict(`Built-in /${commandName} marker points at a different command; refusing to rewrite it.`);
+  if (marker.resourceId && marker.resourceId !== command.id) builtinConflict(`Built-in /${commandName} marker points at a different command; refusing to rewrite it.`);
   if (marker.state === 'disabled' || marker.state === 'tombstone') {
     actions.push({ assetKey: commandName, kind: 'command', scope: 'repository', repositoryId, action: 'skipped', detail: `/${commandName} is ${marker.state}` });
     return;
   }
 
-  const targetLayout = layout.current(permission);
+  const targetLayout = layout.current(command.permission);
   const targetAssets = new Map<string, PromptAsset>();
   for (const targetBinding of targetLayout.bindings) {
     const role = targetBinding.role;
@@ -446,22 +378,17 @@ async function convergeLegacyCommandLayout(
   const targetBindings = targetLayout.bindings.map((targetBinding, index) => {
     const asset = targetAssets.get(targetBinding.role);
     if (!asset) builtinConflict(`required active Prompt role is unavailable: ${targetBinding.role}`);
-    return { asset, position: index + 1, bindingKind: targetBinding.bindingKind };
+    return { assetId: asset.id, position: index + 1, enabled: true, bindingKind: targetBinding.bindingKind };
   });
-  await transaction.execute('DELETE FROM command_prompts WHERE command_id = :command_id', { command_id: String(command.id) });
-  for (const binding of targetBindings) {
-    await transaction.execute(`INSERT INTO command_prompts(command_id, prompt_asset_id, position, enabled, binding_kind)
-      VALUES (:command_id, :prompt_asset_id, :position, 1, :binding_kind)`, { command_id: String(command.id), prompt_asset_id: binding.asset.id,
-      position: binding.position, binding_kind: binding.bindingKind });
-  }
-  await transaction.execute(`UPDATE commands SET revision = revision + 1, updated_at = :updated_at WHERE id = :id`, {
-    id: String(command.id), updated_at: isoNow(),
-  });
+  await transaction.data.writeCommandBindings(command.id, targetBindings, command.skillBindings);
+  const updatedCommand = await transaction.data.updateCommand(command.id, {}, isoNow());
   await bumpRepository(transaction, repositoryId);
-  const finalCommand = await transaction.execute('SELECT revision FROM commands WHERE id = :id', { id: String(command.id) });
-  const allBound = await transaction.execute('SELECT prompt_asset_id FROM command_prompts WHERE command_id = :id ORDER BY position', { id: String(command.id) });
-  await putMarker(transaction, { repositoryId, seedKey: `command:${commandName}`, resourceKind: 'command', resourceId: String(command.id),
-    sourceDigest: contentDigest(allBound.rows.map(row => String(row.prompt_asset_id)).join(':')), sourceRevision: numberValue(finalCommand.rows[0], 'revision'), state: marker.state });
+  await putMarker(transaction, {
+    repositoryId, seedKey: `command:${commandName}`, resourceKind: 'command', resourceId: command.id,
+    sourceDigest: contentDigest(targetBindings.map(b => b.assetId).join(':')),
+    sourceRevision: updatedCommand?.revision ?? command.revision + 1,
+    state: marker.state,
+  });
   const currentRoles = new Set(targetLayout.bindings.map(targetBinding => targetBinding.role));
   for (const legacyBinding of legacyLayout.bindings) {
     if (!currentRoles.has(legacyBinding.role)) actions.push({ assetKey: commandName, kind: 'binding', scope: 'repository', repositoryId, action: 'binding_removed', detail: legacyBinding.role });
@@ -474,52 +401,43 @@ const OPAQUE_OUTPUT_MIGRATION: BuiltinAssetMigration = {
   description: 'Converge known legacy Prompt bodies and command bindings to the opaque-output new-run contract.',
   async apply(transaction, context) {
     const actions: BuiltinMigrationAction[] = [];
+    const repositories = await transaction.data.listRepositories();
     for (const key of OPAQUE_OUTPUT_PROMPT_KEYS) {
       const definition = builtinPromptBySlug(key);
       if (!definition) builtinConflict(`The ${key} Prompt is missing from the builtin registry.`);
       const content = await context.sourceContent(definition);
       const publicAsset = await promptBySlug(transaction, 'public', null, definition.slug);
       if (publicAsset) await convergeKnownLegacyPrompt(transaction, definition, content, publicAsset, actions);
-      const repositories = await transaction.execute('SELECT id FROM repositories ORDER BY full_name_normalized');
-      for (const row of repositories.rows) {
-        const repositoryId = String(row.id);
-        for (const asset of await repositoryPromptsBySlug(transaction, repositoryId, definition.slug)) {
-          await convergeKnownLegacyPrompt(transaction, definition, content, asset, actions);
-        }
+      for (const repository of repositories) {
+        const asset = await promptBySlug(transaction, 'repository', repository.id, definition.slug);
+        if (asset) await convergeKnownLegacyPrompt(transaction, definition, content, asset, actions);
       }
     }
-    const repositories = await transaction.execute('SELECT id FROM repositories ORDER BY full_name_normalized');
-    for (const row of repositories.rows) {
-      const repositoryId = String(row.id);
-      await convergeLegacyCommandLayout(transaction, repositoryId, 'review', actions);
-      await convergeLegacyCommandLayout(transaction, repositoryId, 'ci', actions);
-      await convergeLegacyCommandLayout(transaction, repositoryId, 'conflict', actions);
+    for (const repository of repositories) {
+      await convergeLegacyCommandLayout(transaction, repository.id, 'review', actions);
+      await convergeLegacyCommandLayout(transaction, repository.id, 'ci', actions);
+      await convergeLegacyCommandLayout(transaction, repository.id, 'conflict', actions);
     }
     return actions;
   },
 };
 
-/** Narrowly converge the system-owned built-in /conflict command; never touch operator-owned commands. */
 async function convergeSeededConflictCommand(
   transaction: ControlPlaneTransaction,
   repositoryId: string,
   definition: BuiltinPromptDefinition,
   planMode: PromptAsset,
-  command: { id: string; permission: string },
+  command: { id: string; permission: string; skillBindings: { assetId: string; position: number; enabled: boolean }[] },
   actions: BuiltinMigrationAction[],
 ) {
   const record = (kind: 'command' | 'binding', action: BuiltinAssetAction, detail?: string) => {
     actions.push({ assetKey: definition.key, kind, scope: 'repository', repositoryId, action, ...(detail ? { detail } : {}) });
   };
-  const bindings = await transaction.execute(`SELECT b.prompt_asset_id AS asset_id, b.position, b.enabled AS binding_enabled, b.binding_kind, p.role, p.enabled AS asset_enabled
-    FROM command_prompts b JOIN prompt_assets p ON p.id = b.prompt_asset_id WHERE b.command_id = :id`, { id: command.id });
-  const planModeRows = bindings.rows.filter(row => String(row.role ?? '') === definition.role);
-  const activePlanMode = planModeRows.some(row => numberValue(row, 'binding_enabled') === 1 && numberValue(row, 'asset_enabled') === 1);
+  const bound = await transaction.data.loadCommandBoundAssets(command.id);
+  const planModeRows = bound.prompts.filter(row => row.asset.role === definition.role);
+  const activePlanMode = planModeRows.some(row => row.binding.enabled && row.asset.enabled);
 
   if (planModeRows.length > 0 && !activePlanMode) {
-    // An operator disabled the binding or the Prompt. That intent is ambiguous,
-    // so do not silently enable it and do not converge the permission into a
-    // state the resolver would reject.
     record('binding', 'skipped', 'inactive plan-mode binding preserved');
     return;
   }
@@ -528,41 +446,30 @@ async function convergeSeededConflictCommand(
   if (!permissionNeedsChange && !bindingNeedsChange) { record('binding', 'binding_present'); return; }
 
   if (permissionNeedsChange) {
-    await transaction.execute(`UPDATE commands SET permission = 'read_write_approval', revision = revision + 1, updated_at = :updated_at WHERE id = :id`, {
-      id: command.id, updated_at: isoNow(),
-    });
+    await transaction.data.updateCommand(command.id, { permission: 'read_write_approval' }, isoNow());
     record('command', 'command_permission_converged', 'read_write → read_write_approval');
   }
   if (bindingNeedsChange) {
-    const existingBindings = bindings.rows
-      .map(row => ({ assetId: textValue(row, 'asset_id'), position: numberValue(row, 'position'), enabled: numberValue(row, 'binding_enabled'), bindingKind: textValue(row, 'binding_kind'), role: textValue(row, 'role') }))
-      .sort((left, right) => left.position - right.position);
+    const existingBindings = [...bound.prompts].sort((left, right) => left.binding.position - right.binding.position).map(row => row.binding);
     const commonIndex = existingBindings.findIndex(row => row.bindingKind === 'common');
     const nextBindings = [...existingBindings];
     nextBindings.splice(commonIndex < 0 ? nextBindings.length : commonIndex, 0, {
-      assetId: planMode.id, position: 0, enabled: 1, bindingKind: 'auxiliary', role: definition.role,
+      assetId: planMode.id, position: 0, enabled: true, bindingKind: 'auxiliary',
     });
-    await transaction.execute('DELETE FROM command_prompts WHERE command_id = :id', { id: command.id });
-    for (const [index, binding] of nextBindings.entries()) {
-      await transaction.execute(`INSERT INTO command_prompts(command_id, prompt_asset_id, position, enabled, binding_kind)
-        VALUES (:command_id, :prompt_asset_id, :position, :enabled, :binding_kind)`, {
-        command_id: command.id, prompt_asset_id: binding.assetId, position: index + 1, enabled: binding.enabled,
-        binding_kind: binding.bindingKind,
-      });
-    }
+    const reindexed = nextBindings.map((b, index) => ({ ...b, position: index + 1 }));
+    await transaction.data.writeCommandBindings(command.id, reindexed, command.skillBindings);
     record('binding', 'binding_added');
   }
-  // Converge command/repository revision and the ownership marker exactly once,
-  // from the state actually written, so marker.sourceRevision can never drift.
   if (bindingNeedsChange && !permissionNeedsChange) {
-    await transaction.execute('UPDATE commands SET revision = revision + 1, updated_at = :updated_at WHERE id = :id', { id: command.id, updated_at: isoNow() });
+    await transaction.data.updateCommand(command.id, {}, isoNow());
   }
   await bumpRepository(transaction, repositoryId);
-  const finalCommand = await transaction.execute('SELECT revision FROM commands WHERE id = :id', { id: command.id });
-  const allBound = await transaction.execute('SELECT prompt_asset_id FROM command_prompts WHERE command_id = :id ORDER BY position', { id: command.id });
-  await putMarker(transaction, { repositoryId, seedKey: 'command:conflict', resourceKind: 'command', resourceId: command.id,
-    sourceDigest: contentDigest(allBound.rows.map(row => String(row.prompt_asset_id)).join(':')),
-    sourceRevision: numberValue(finalCommand.rows[0], 'revision'), state: 'seeded' });
+  const finalCommand = (await transaction.data.getCommand(command.id))!;
+  await putMarker(transaction, {
+    repositoryId, seedKey: 'command:conflict', resourceKind: 'command', resourceId: command.id,
+    sourceDigest: contentDigest(finalCommand.promptBindings.map(b => b.assetId).join(':')),
+    sourceRevision: finalCommand.revision, state: 'seeded',
+  });
 }
 
 const PLAN_MODE_MIGRATION: BuiltinAssetMigration = {
@@ -575,37 +482,28 @@ const PLAN_MODE_MIGRATION: BuiltinAssetMigration = {
     const content = await context.sourceContent(definition);
     const publicAsset = await ensurePublicBuiltinPrompt(transaction, definition, content, actions);
     if (!publicAsset) {
-      actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: null, action: 'skipped',
-        detail: 'public plan-mode Prompt is unavailable' });
+      actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: null, action: 'skipped', detail: 'public plan-mode Prompt is unavailable' });
       return actions;
     }
-    const repositories = await transaction.execute('SELECT * FROM repositories ORDER BY full_name_normalized');
-    for (const row of repositories.rows) {
-      const repository = repositoryFromRow(row);
-      // Only a repository whose built-in /conflict is still PatchPaw-owned gets a
-      // repository copy/binding. A repository without that command, or with an
-      // operator-owned one, keeps its configuration untouched (section 12.2).
-      const commandResult = await transaction.execute(`SELECT * FROM commands
-        WHERE repository_id = :repository_id AND slash_name = 'conflict'`, { repository_id: repository.id });
-      if (!commandResult.rows[0]) {
-        actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: repository.id, action: 'skipped',
-          detail: 'no built-in /conflict command' });
+    const repositories = await transaction.data.listRepositories();
+    for (const repository of repositories) {
+      const command = await transaction.data.getCommandByName(repository.id, 'conflict');
+      if (!command) {
+        actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: repository.id, action: 'skipped', detail: 'no built-in /conflict command' });
         continue;
       }
       const commandMarker = await findMarker(transaction, repository.id, 'command:conflict');
       if (commandMarker?.state !== 'seeded') {
-        actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: repository.id,
-          action: 'preserved_override', detail: 'operator-owned /conflict' });
+        actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: repository.id, action: 'preserved_override', detail: 'operator-owned /conflict' });
         continue;
       }
       const planMode = await ensureRepositoryPlanModeCopy(transaction, definition, repository.id, publicAsset, actions);
       if (!planMode) {
-        actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: repository.id, action: 'skipped',
-          detail: 'repository plan-mode Prompt is unavailable' });
+        actions.push({ assetKey: definition.key, kind: 'command', scope: 'repository', repositoryId: repository.id, action: 'skipped', detail: 'repository plan-mode Prompt is unavailable' });
         continue;
       }
       await convergeSeededConflictCommand(transaction, repository.id, definition, planMode, {
-        id: String(commandResult.rows[0].id), permission: String(commandResult.rows[0].permission),
+        id: command.id, permission: command.permission, skillBindings: command.skillBindings,
       }, actions);
     }
     return actions;
@@ -613,31 +511,18 @@ const PLAN_MODE_MIGRATION: BuiltinAssetMigration = {
 };
 
 export const BUILTIN_ASSET_MIGRATIONS: readonly BuiltinAssetMigration[] = [PLAN_MODE_MIGRATION, OPAQUE_OUTPUT_MIGRATION];
-
 export const BUILTIN_ASSET_MIGRATION_IDS = BUILTIN_ASSET_MIGRATIONS.map(migration => migration.id);
 
-async function loadApplied(transaction: ControlPlaneTransaction, id: string) {
-  const result = await transaction.execute('SELECT id FROM builtin_asset_migrations WHERE id = :id', { id });
-  return Boolean(result.rows[0]);
-}
-
-/**
- * Apply every pending builtin-asset migration in order. Already-recorded
- * migrations are skipped; `force` re-runs them to prove idempotency.
- */
 export async function runBuiltinAssetMigrations(db: ControlPlaneDb, options: BuiltinAssetMigrationOptions = {}): Promise<BuiltinAssetMigrationReport[]> {
   const context: BuiltinMigrationContext = { sourceContent: definition => sourceContent(definition, options.operationRoot) };
   return db.transaction(async transaction => {
     const reports: BuiltinAssetMigrationReport[] = [];
     for (const migration of BUILTIN_ASSET_MIGRATIONS) {
       if (options.only && !options.only.includes(migration.id)) continue;
-      if (!options.force && await loadApplied(transaction, migration.id)) continue;
+      if (!options.force && await transaction.data.hasBuiltinMigration(migration.id)) continue;
       const actions = await migration.apply(transaction, context);
       const report: BuiltinAssetMigrationReport = { migrationId: migration.id, description: migration.description, appliedAt: isoNow(), actions };
-      await transaction.execute(`INSERT INTO builtin_asset_migrations(id, applied_at, report_json) VALUES (:id, :applied_at, :report_json)
-        ON CONFLICT(id) DO UPDATE SET applied_at = excluded.applied_at, report_json = excluded.report_json`, {
-        id: migration.id, applied_at: report.appliedAt, report_json: JSON.stringify(report),
-      });
+      await transaction.data.upsertBuiltinMigration(migration.id, report.appliedAt, report as unknown as Record<string, unknown>);
       reports.push(report);
     }
     return reports;
@@ -645,9 +530,12 @@ export async function runBuiltinAssetMigrations(db: ControlPlaneDb, options: Bui
 }
 
 export async function listBuiltinAssetMigrations(db: ControlPlaneDb) {
-  const result = await db.execute('SELECT id, applied_at, report_json FROM builtin_asset_migrations ORDER BY applied_at, id');
-  return result.rows.map(row => ({ id: textValue(row, 'id'), appliedAt: textValue(row, 'applied_at'),
-    report: parseBuiltinAssetMigrationReport(textValue(row, 'report_json')) }));
+  const rows = await db.data.listBuiltinMigrations();
+  return rows.map(row => ({
+    id: row.id,
+    appliedAt: row.appliedAt,
+    report: parseBuiltinAssetMigrationReport(row.reportJson),
+  }));
 }
 
 const BUILTIN_ASSET_ACTIONS: ReadonlySet<string> = new Set([
@@ -655,7 +543,6 @@ const BUILTIN_ASSET_ACTIONS: ReadonlySet<string> = new Set([
   'converged_legacy', 'conflict', 'skipped', 'binding_added', 'binding_removed', 'binding_present',
   'command_permission_converged', 'command_layout_converged',
 ]);
-
 const BUILTIN_ASSET_KINDS: ReadonlySet<string> = new Set(['prompt', 'binding', 'command']);
 const BUILTIN_ASSET_SCOPES: ReadonlySet<string> = new Set(['public', 'repository']);
 
@@ -671,12 +558,11 @@ function isBuiltinMigrationAction(value: unknown): value is BuiltinMigrationActi
   return value.detail === undefined || typeof value.detail === 'string';
 }
 
-function parseBuiltinAssetMigrationReport(raw: string): BuiltinAssetMigrationReport {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw) as unknown;
-  } catch {
-    throw new ControlPlaneError('invalid_configuration', 'Builtin asset migration report is not valid JSON.', 'builtin_asset_migrations');
+function parseBuiltinAssetMigrationReport(raw: unknown): BuiltinAssetMigrationReport {
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try { value = JSON.parse(raw) as unknown; }
+    catch { throw new ControlPlaneError('invalid_configuration', 'Builtin asset migration report is not valid JSON.', 'builtin_asset_migrations'); }
   }
   if (!isRecord(value) || typeof value.migrationId !== 'string' || typeof value.description !== 'string'
       || typeof value.appliedAt !== 'string' || !Array.isArray(value.actions) || !value.actions.every(isBuiltinMigrationAction)) {

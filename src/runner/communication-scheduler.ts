@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs';
 import { createGitHub, type GitHubReader } from '../github/client.ts';
 import { prepareControlPlaneDb } from '../control-plane/db.ts';
+import { hasConfiguredDatabaseUrl } from '../db/pool.ts';
 import { claimRun, hasLiveWorkers, readState, statePath, workerStatus } from './state.ts';
 import { retryAfterMs } from '../harness/retry.ts';
 import { drainDueDeliveries, OUTBOUND_LOCK_BUSY_RETRY_MS, safeError, type OutboundConnection, type OutboundItem, type StoredItem } from './outbound.ts';
@@ -129,7 +129,9 @@ export function startCommunicationScheduler(config: SchedulerConfig, githubOverr
   const processInbound = async () => {
     if (!store || (!github?.readPullRequest && !config.inboundScmReader)) return;
     for (const stored of await store.listDueInbound(new Date().toISOString(), 25)) {
-      await verifyInboundNow(config.root, stored, github, onVerified, config.inboundScmReader);
+      await verifyInboundNow(config.root, stored, github, onVerified, config.inboundScmReader, {
+        botLogin: botLogin ?? config.appSlug,
+      });
     }
   };
 
@@ -228,7 +230,9 @@ export function startCommunicationScheduler(config: SchedulerConfig, githubOverr
   };
 
   const initialize = (async () => {
-    if (existsSync(patchpawPaths(config.root).controlPlaneDb)) {
+    if (hasConfiguredDatabaseUrl()) {
+      await prepareControlPlaneDb(config.root);
+    } else {
       await prepareControlPlaneDb(config.root).catch(() => {});
     }
     store = await openCommunicationStore(config.root, config.legacyHome);

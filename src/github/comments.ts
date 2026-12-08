@@ -10,28 +10,56 @@ export type { RunNotice } from '../runner/run-notice.ts';
 const commentEvent = z.object({
   action: z.literal('created'),
   installation: z.object({ id: z.number().int().positive() }),
-  repository: z.object({ full_name: z.string().regex(/^[\w.-]+\/[\w.-]+$/) }),
+  repository: z.object({
+    id: z.number().int().positive().optional(),
+    full_name: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  }),
   issue: z.object({ number: z.number().int().positive(), pull_request: z.object({}) }),
-  comment: z.object({ id: z.number().int().positive(), body: z.string(), html_url: z.url(),
-    author_association: z.string(), created_at: z.string().optional(), user: z.object({ login: z.string(), type: z.string() }) }),
+  comment: z.object({
+    id: z.number().int().positive(),
+    body: z.string(),
+    html_url: z.url(),
+    author_association: z.string().optional(),
+    created_at: z.string().optional(),
+    user: z.object({
+      id: z.union([z.number().int().positive(), z.string().min(1)]),
+      login: z.string(),
+      type: z.string(),
+    }),
+  }),
 });
 
-export function humanReply(payload: unknown, botLogin: string, sourceEventId?: string) {
+export function humanReply(payload: unknown, botLogin: string, sourceEventId?: string): NormalizedHumanReply | null {
   const parsed = commentEvent.safeParse(payload);
   if (!parsed.success) return null;
   const { repository, installation, issue, comment } = parsed.data;
-  const login = botLogin.replace(/\[bot\]$/i, "");
+  const login = botLogin.replace(/\[bot\]$/i, '');
   const mention = new RegExp(`(^|\\s)@${login.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\[bot\\])?(?=$|[\\s:,.!?，。！？：])`, 'i');
-  // Let an unqualified author reach the durable rejection path only for the exact executable
-  // control form. Quoted or ordinary discussion that merely contains "/approval" remains a
-  // normal ignored chatter event and cannot wake a worker.
-  const approvalMention = new RegExp(`^[\\t ]*@${login.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}(?:\\[bot\\])?\\s+\\/(?:approval|approve)(?=$|\\s)`, 'i').test(comment.body);
-  if (comment.user.type === 'Bot' || !mention.test(comment.body)
-    || (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment.author_association) && !approvalMention)) return null;
-  return { repo: repository.full_name, pr_number: issue.number, installation_id: installation.id,
-    comment_id: comment.id, author: comment.user.login, body: comment.body, url: comment.html_url,
-    author_association: comment.author_association, ...(comment.created_at ? { created_at: comment.created_at } : {}),
-    ...(sourceEventId ? { source_event_id: sourceEventId } : {}) };
+  const normalizedUserLogin = comment.user.login.toLowerCase();
+  if (
+    comment.user.type === 'Bot'
+    || normalizedUserLogin === botLogin.toLowerCase()
+    || normalizedUserLogin.endsWith('[bot]')
+    || !mention.test(comment.body)
+  ) {
+    return null;
+  }
+  return {
+    repo: repository.full_name,
+    pr_number: issue.number,
+    installation_id: installation.id,
+    comment_id: comment.id,
+    author: comment.user.login,
+    author_id: String(comment.user.id),
+    body: comment.body,
+    url: comment.html_url,
+    platform: 'github',
+    repository_path: repository.full_name,
+    ...(repository.id !== undefined ? { project_id: String(repository.id) } : {}),
+    ...(comment.author_association ? { author_association: comment.author_association } : {}),
+    ...(comment.created_at ? { created_at: comment.created_at } : {}),
+    ...(sourceEventId ? { source_event_id: sourceEventId } : {}),
+  };
 }
 /** Compatibility export for webhook callers; shared lifecycle code uses the normalized type. */
 export type HumanReply = NormalizedHumanReply;

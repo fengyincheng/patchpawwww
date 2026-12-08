@@ -57,6 +57,7 @@ export function createGitHub(config: { appId: number; privateKey: string }, base
             .map(label => (typeof label === 'string' ? label : label?.name ?? ''))
             .filter(Boolean),
           author: {
+            id: pr.user?.id !== undefined ? String(pr.user.id) : null,
             login: pr.user?.login ?? '',
             type: pr.user?.type ?? 'User',
           },
@@ -95,6 +96,7 @@ export function createGitHub(config: { appId: number; privateKey: string }, base
         title: pr.title ?? '',
         html_url: pr.html_url ?? '',
         author: {
+          id: pr.user?.id !== undefined ? String(pr.user.id) : null,
           login: pr.user?.login ?? '',
           type: pr.user?.type ?? 'User',
         },
@@ -127,7 +129,7 @@ export interface GitHubPullRequestDetails {
     mergeable: boolean | null;
     mergeable_state: string;
     labels: string[];
-    author: { login: string; type: string };
+    author: { id?: string | null; login: string; type: string };
     base: { ref: string; sha: string; repo: { id: number; full_name: string } };
     head: { ref: string; sha: string; repo: { full_name: string } | null };
   };
@@ -138,7 +140,7 @@ export interface GitHubOpenPullRequestSummary {
   draft: boolean;
   title: string;
   html_url: string;
-  author: { login: string; type: string };
+  author: { id?: string | null; login: string; type: string };
   labels: string[];
   base: { ref: string; sha: string; repo: { full_name: string } };
   head: { ref: string; sha: string; repo: { full_name: string } | null };

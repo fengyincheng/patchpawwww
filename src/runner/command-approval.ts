@@ -1,7 +1,70 @@
 import type { ChangeRequestSnapshot } from '../scm/types.ts';
-import type { HumanReply } from './human-reply.ts';
+import type { GitHubActorTier, HumanReply } from './human-reply.ts';
+import type { GitHubRequestedAction } from './command.ts';
 import type { WorkspaceState } from '../workspace/manager.ts';
 import type { ApprovalPlan, ApprovalPlanStatus } from './approval-plans.ts';
+
+export type EffectiveGitHubTier = GitHubActorTier | 'stranger_denied';
+
+export interface GitHubRepoAccessPolicy {
+  allowStrangerLv0: boolean;
+}
+
+export interface GitHubActorPermissionEntry {
+  githubUserId: string;
+  loginCached?: string | null;
+  tier: GitHubActorTier;
+}
+
+export interface GitHubActorAccessDecision {
+  allowed: boolean;
+  effectiveTier: EffectiveGitHubTier;
+  reason?: 'actor_blocked' | 'stranger_not_allowed' | 'insufficient_tier' | 'missing_actor_id';
+}
+
+export function resolveEffectiveGitHubTier(
+  policy: GitHubRepoAccessPolicy,
+  actorEntry?: Pick<GitHubActorPermissionEntry, 'tier'> | null,
+): EffectiveGitHubTier {
+  if (actorEntry?.tier === 'blocked') return 'blocked';
+  if (actorEntry) return actorEntry.tier;
+  return policy.allowStrangerLv0 ? 'lv0' : 'stranger_denied';
+}
+
+export function canEffectiveTierPerform(effectiveTier: EffectiveGitHubTier, action: GitHubRequestedAction): boolean {
+  if (effectiveTier === 'blocked' || effectiveTier === 'stranger_denied') return false;
+  if (effectiveTier === 'lv2') return true;
+  if (effectiveTier === 'lv1') {
+    if (action.kind === 'control') return false;
+    return true;
+  }
+  // lv0: basic @patchpaw conversation + read_only commands only
+  if (action.kind === 'conversation') return true;
+  if (action.kind === 'command' && action.permission === 'read_only') return true;
+  return false;
+}
+
+export function evaluateGitHubActorAccess(input: {
+  authorId?: string | null;
+  policy: GitHubRepoAccessPolicy;
+  actorEntry?: Pick<GitHubActorPermissionEntry, 'tier'> | null;
+  action: GitHubRequestedAction;
+}): GitHubActorAccessDecision {
+  if (!input.authorId || !input.authorId.trim()) {
+    return { allowed: false, effectiveTier: 'stranger_denied', reason: 'missing_actor_id' };
+  }
+  const effectiveTier = resolveEffectiveGitHubTier(input.policy, input.actorEntry);
+  if (effectiveTier === 'blocked') {
+    return { allowed: false, effectiveTier, reason: 'actor_blocked' };
+  }
+  if (effectiveTier === 'stranger_denied') {
+    return { allowed: false, effectiveTier, reason: 'stranger_not_allowed' };
+  }
+  if (!canEffectiveTierPerform(effectiveTier, input.action)) {
+    return { allowed: false, effectiveTier, reason: 'insufficient_tier' };
+  }
+  return { allowed: true, effectiveTier };
+}
 
 export class CommandApprovalRejected extends Error {
   constructor(readonly code: string, message: string) { super(message); this.name = 'CommandApprovalRejected'; }
@@ -23,22 +86,31 @@ export function isSameRepoWriteback(changeRequest: ChangeRequestSnapshot, repo: 
 }
 
 /**
- * Event provenance, not actor RBAC. A generic `/approval` is only honoured when it entered through
- * a verified, durable GitHub webhook event (a delivery id and a real comment id). The author
- * association is recorded as an event fact but never used to grant or deny approval.
+ * Event provenance and actor tier check. A generic `/approval` is only honoured when it entered
+ * through a verified, durable SCM webhook event AND (for GitHub) carries a valid `author_id`
+ * authorized at tier `lv2`.
  */
 export function assertApprovalProvenance(input: {
-  reply?: Pick<HumanReply, 'comment_id' | 'source_event_id' | 'created_at' | 'author'>;
+  reply?: Pick<HumanReply, 'comment_id' | 'source_event_id' | 'created_at' | 'author' | 'author_id' | 'platform' | 'actor_tier'>;
   botLogin: string;
   plan: ApprovalPlan;
+  effectiveTier?: EffectiveGitHubTier;
 }) {
-  const { reply, botLogin, plan } = input;
+  const { reply, botLogin, plan, effectiveTier } = input;
   if (!reply || !reply.source_event_id || !Number.isSafeInteger(reply.comment_id) || reply.comment_id < 1) {
     rejectCommandApproval('approval_event_invalid', 'Approval 必须来自已验证并 durable 化的 SCM webhook 评论（缺少 source event 或有效 comment id）；不会把本地缺失 provenance 的评论当作授权。');
   }
-  // Bot exclusion is mechanical, never role qualification: any human author association approves.
   if (reply.author.toLowerCase() === botLogin.toLowerCase() || reply.author.toLowerCase().endsWith('[bot]')) {
-    rejectCommandApproval('unauthorized_actor', 'Bot 不能审批自己的 Plan；这不是角色资格检查。');
+    rejectCommandApproval('unauthorized_actor', 'Bot 不能审批自己的 Plan。');
+  }
+  if (reply.platform !== 'gitlab') {
+    if (!reply.author_id || !reply.author_id.trim()) {
+      rejectCommandApproval('approval_event_invalid', 'GitHub Approval 评论缺少 author_id（comment.user.id），拒绝审批。');
+    }
+    const tier = effectiveTier ?? reply.actor_tier;
+    if (tier !== undefined && tier !== 'lv2') {
+      rejectCommandApproval('unauthorized_actor', `当前用户权限层级 (${tier}) 无权执行 /approval；仅白名单 lv2 用户可审批。`);
+    }
   }
   const publication = plan.publication;
   if (publication?.remote_id !== undefined && reply.comment_id <= publication.remote_id) {

@@ -8,6 +8,13 @@ import { saveHumanReply } from '../../src/runner/human-feedback.ts';
 import { statePath } from '../../src/runner/state.ts';
 import { budget } from '../../src/harness/budget.ts';
 import { nodeFileExists, nodeWriteFile } from './portable-commands.ts';
+import {
+  bootstrapControlPlane,
+  closeControlPlaneDb,
+  createRepositoryActorPermission,
+  getRepositoryByName,
+  openControlPlaneDb,
+} from '../../src/control-plane/index.ts';
 
 export type FixtureMode = 'fresh' | 'legacy';
 type ModelReply = { tool: string; args: Record<string, unknown> } | { text: string };
@@ -51,6 +58,19 @@ export async function fixture(t: TestContext, initialMention = true, mode: Fixtu
     holdModel: undefined as undefined | (() => Promise<void>) };
   const publishedReviews: any[] = [];
   const publishedComments: any[] = [];
+  const mentionedComments = new Map<number, { id: number; body: string; user: { id: number; login: string; type: string } }>();
+  const db = await openControlPlaneDb(root);
+  try {
+    await bootstrapControlPlane({ root, env: process.env, repositories: [{ fullName: 'owner/lab' }], controlPlaneDb: db });
+    const repoRow = (await getRepositoryByName(db, 'owner/lab'))!;
+    await createRepositoryActorPermission(db, repoRow.id, {
+      githubUserId: '1001',
+      loginCached: 'owner',
+      tier: 'lv2',
+    });
+  } finally {
+    closeControlPlaneDb(db);
+  }
   // The resolved status of every comment POST, recorded at decision time: tests that toggle
   // publication status must wait on a completed outcome, never on request arrival, because the
   // mock reads the control flag after an internal await.
@@ -62,7 +82,8 @@ export async function fixture(t: TestContext, initialMention = true, mode: Fixtu
   };
   const requestStop = async () => {
     await saveHumanReply(statePath(join(root, 'data/state'), 'owner/lab', 7), {
-      repo: 'owner/lab', pr_number: 7, installation_id: 42, comment_id: 199, author: 'owner',
+      repo: 'owner/lab', pr_number: 7, installation_id: 42, comment_id: 199, author: 'owner', author_id: '1001',
+      platform: 'github', project_id: '10', repository_path: 'owner/lab',
       body: '@patchpawwww /stop', url: 'https://github.com/owner/lab/pull/7#issuecomment-199' });
     await new Promise(resolve => setTimeout(resolve, 400));
   };
@@ -169,6 +190,15 @@ export async function fixture(t: TestContext, initialMention = true, mode: Fixtu
     if (path.endsWith('/check-runs')) return json({ total_count: 1, check_runs: [{ name: 'unit', status: 'completed', conclusion: control.redAlways || head === base ? 'failure' : 'success', html_url: 'https://github.com/owner/lab/actions/runs/9' }] });
     if (path.endsWith('/status')) return json({ state: 'pending', statuses: [] });
     if (path.endsWith('/actions/runs')) return json({ total_count: 0, workflow_runs: [] });
+    if (path.includes('/repos/owner/lab/issues/comments/')) {
+      const commentId = Number(path.split('/').pop());
+      const comment = mentionedComments.get(commentId);
+      if (!comment) return json({ message: 'Not Found' }, 404);
+      return json(comment);
+    }
+    if (path.includes('/repos/owner/lab/collaborators/') && path.endsWith('/permission')) {
+      return json({ permission: 'admin' });
+    }
     if (path.endsWith('/issues/7/comments')) {
       if (!body) return json(publishedComments);
       // An optional per-post status sequence lets a test fail one specific publication
@@ -190,9 +220,13 @@ export async function fixture(t: TestContext, initialMention = true, mode: Fixtu
     }
     throw new Error(`Unexpected fixture endpoint: ${path}`);
   });
-  const mention = (body: string, comment_id = 100) => saveHumanReply(statePath(join(root, 'data/state'), 'owner/lab', 7), {
-    repo: 'owner/lab', pr_number: 7, installation_id: 42, comment_id, author: 'owner', body,
-    url: `https://github.com/owner/lab/pull/7#issuecomment-${comment_id}`, author_association: 'OWNER', source_event_id: `fixture-delivery-${comment_id}` });
+  const mention = (body: string, comment_id = 100) => {
+    mentionedComments.set(comment_id, { id: comment_id, body, user: { id: 1001, login: 'owner', type: 'User' } });
+    return saveHumanReply(statePath(join(root, 'data/state'), 'owner/lab', 7), {
+      repo: 'owner/lab', pr_number: 7, installation_id: 42, comment_id, author: 'owner', author_id: '1001',
+      platform: 'github', project_id: '10', repository_path: 'owner/lab',
+      body, url: `https://github.com/owner/lab/pull/7#issuecomment-${comment_id}`, author_association: 'OWNER', source_event_id: `fixture-delivery-${comment_id}` });
+  };
   if (initialMention) await mention('@patchpawwww /CI');
   return { config, root, base, calls, modelInputs, control, mention, remote, publishedReviews, publishedComments, commentOutcomes };
 }

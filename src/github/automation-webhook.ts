@@ -6,12 +6,14 @@ const shaSchema = z.string().regex(/^[a-f0-9]{40}$/i);
 export const AUTOMATION_PR_ACTIONS = ['opened', 'reopened', 'synchronize', 'ready_for_review', 'labeled'] as const;
 export type AutomationPrAction = typeof AUTOMATION_PR_ACTIONS[number];
 
+const actorIdSchema = z.union([z.number().int().positive(), z.string().min(1)]).optional();
+
 const prLifecycleSchema = z.object({
   action: z.enum(AUTOMATION_PR_ACTIONS),
   installation: z.object({ id: z.number().int().positive() }),
   repository: z.object({ id: z.number().int().positive(), full_name: fullNameSchema }),
   label: z.object({ name: z.string().min(1) }).optional(),
-  sender: z.object({ login: z.string(), type: z.string().optional() }).optional(),
+  sender: z.object({ id: actorIdSchema, login: z.string(), type: z.string().optional() }).optional(),
   pull_request: z.object({
     number: z.number().int().positive(),
     state: z.string().optional(),
@@ -20,7 +22,7 @@ const prLifecycleSchema = z.object({
     html_url: z.string().optional(),
     mergeable: z.boolean().nullable().optional(),
     mergeable_state: z.string().nullable().optional(),
-    user: z.object({ login: z.string(), type: z.string().optional() }).nullable().optional(),
+    user: z.object({ id: actorIdSchema, login: z.string(), type: z.string().optional() }).nullable().optional(),
     labels: z.array(z.union([z.string(), z.object({ name: z.string() })])).optional(),
     base: z.object({
       ref: z.string().min(1),
@@ -39,6 +41,7 @@ const checkSuiteSchema = z.object({
   action: z.literal('completed'),
   installation: z.object({ id: z.number().int().positive() }),
   repository: z.object({ id: z.number().int().positive(), full_name: fullNameSchema }),
+  sender: z.object({ id: actorIdSchema, login: z.string().optional(), type: z.string().optional() }).optional(),
   check_suite: z.object({
     id: z.number().int().positive(),
     head_branch: z.string().nullable().optional(),
@@ -62,7 +65,7 @@ const pushSchema = z.object({
   installation: z.object({ id: z.number().int().positive() }),
   repository: z.object({ id: z.number().int().positive(), full_name: fullNameSchema, default_branch: z.string().optional() }),
   pusher: z.object({ name: z.string().optional() }).optional(),
-  sender: z.object({ login: z.string().optional(), type: z.string().optional() }).optional(),
+  sender: z.object({ id: actorIdSchema, login: z.string().optional(), type: z.string().optional() }).optional(),
 });
 
 export interface NormalizedPrLifecycleEvent {
@@ -76,8 +79,10 @@ export interface NormalizedPrLifecycleEvent {
   draft: boolean;
   title: string;
   html_url: string;
+  author_id: string | null;
   author_login: string;
   author_type: string;
+  sender_id: string | null;
   sender_login: string;
   labels: string[];
   added_label: string | null;
@@ -101,6 +106,7 @@ export interface NormalizedCheckSuiteFailedEvent {
   head_sha: string;
   conclusion: string;
   app_slug: string | null;
+  sender_id: string | null;
   pull_requests: number[];
 }
 
@@ -114,6 +120,7 @@ export interface NormalizedBranchUpdatedEvent {
   before_sha: string | null;
   after_sha: string;
   pusher_name: string | null;
+  sender_id: string | null;
 }
 
 export type NormalizedAutomationEvent =
@@ -144,8 +151,10 @@ export function normalizePullRequestAutomationEvent(
     draft: Boolean(pr.draft),
     title: pr.title ?? '',
     html_url: pr.html_url ?? '',
+    author_id: pr.user?.id !== undefined ? String(pr.user.id) : null,
     author_login: pr.user?.login ?? '',
     author_type: pr.user?.type ?? 'User',
+    sender_id: data.sender?.id !== undefined ? String(data.sender.id) : null,
     sender_login: data.sender?.login ?? '',
     labels,
     added_label: data.action === 'labeled' ? (data.label?.name ?? null) : null,
@@ -179,6 +188,7 @@ export function normalizeCheckSuiteAutomationEvent(
     head_sha: data.check_suite.head_sha,
     conclusion: data.check_suite.conclusion,
     app_slug: data.check_suite.app?.slug ?? data.check_suite.app?.name ?? null,
+    sender_id: data.sender?.id !== undefined ? String(data.sender.id) : null,
     pull_requests: prNumbers,
   };
 }
@@ -204,5 +214,6 @@ export function normalizePushAutomationEvent(
     before_sha: data.before ?? null,
     after_sha: data.after,
     pusher_name: data.sender?.login ?? data.pusher?.name ?? null,
+    sender_id: data.sender?.id !== undefined ? String(data.sender.id) : null,
   };
 }

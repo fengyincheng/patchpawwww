@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { Row } from '@libsql/client';
 import { ControlPlaneError, invalid, notFound } from './errors.ts';
-import { booleanValue, isoNow, jsonValue, numberValue, optionalNumberValue, rowValue, textValue, type ControlPlaneExecutor, type ControlPlaneTransaction } from './db.ts';
+import { booleanValue, isoNow, jsonValue, numberValue, optionalNumberValue, rowValue, textValue, type ControlPlaneDb, type ControlPlaneTransaction } from './db.ts';
+import type { PgRow } from '../db/pool.ts';
 import type { BootstrapMarker, BootstrapMarkerState, Repository } from './types.ts';
 import { storageKey as scmStorageKey } from '../scm/identity.ts';
 
@@ -53,7 +53,7 @@ export function contentDigest(content: string) {
   return createHash('sha256').update(normalizedContent(content), 'utf8').digest('hex');
 }
 
-export function repositoryFromRow(row: Row): Repository {
+export function repositoryFromRow(row: PgRow): Repository {
   return {
     id: textValue(row, 'id'), fullNameNormalized: textValue(row, 'full_name_normalized'),
     displayName: textValue(row, 'display_name'), revision: numberValue(row, 'revision'),
@@ -76,7 +76,7 @@ export function repositoryStorageKey(input: { scmKind?: 'github' | 'gitlab'; con
   return input.fullName.trim().toLowerCase();
 }
 
-export function markerFromRow(row: Row): BootstrapMarker {
+export function markerFromRow(row: PgRow): BootstrapMarker {
   return {
     id: textValue(row, 'id'), repositoryId: rowValue(row, 'repository_id') === null ? null : textValue(row, 'repository_id'),
     seedKey: textValue(row, 'seed_key'), resourceKind: textValue(row, 'resource_kind'),
@@ -87,48 +87,30 @@ export function markerFromRow(row: Row): BootstrapMarker {
   };
 }
 
-export function repositoryMarkerWhere(repositoryId: string | null) {
-  return repositoryId === null ? { sql: 'repository_id IS NULL', args: {} } : { sql: 'repository_id = :repository_id', args: { repository_id: repositoryId } };
-}
-
-export async function findMarker(executor: { execute: (sql: string, args?: Record<string, string | number | null>) => Promise<{ rows: Row[] }> }, repositoryId: string | null, seedKey: string) {
-  const where = repositoryMarkerWhere(repositoryId);
-  const args: Record<string, string | number | null> = { seed_key: seedKey };
-  if (repositoryId !== null) args.repository_id = repositoryId;
-  const result = await executor.execute(`SELECT * FROM bootstrap_markers WHERE ${where.sql} AND seed_key = :seed_key`, args);
-  return result.rows[0] ? markerFromRow(result.rows[0]) : undefined;
+export async function findMarker(executor: ControlPlaneDb | ControlPlaneTransaction, repositoryId: string | null, seedKey: string) {
+  return executor.data.findMarker(repositoryId, seedKey);
 }
 
 export async function putMarker(
-  executor: ControlPlaneExecutor | ControlPlaneTransaction,
+  executor: ControlPlaneDb | ControlPlaneTransaction,
   input: { repositoryId: string | null; seedKey: string; resourceKind: string; resourceId: string | null; sourceDigest: string; sourceRevision?: number | null; state: BootstrapMarkerState },
 ) {
-  const now = isoNow();
-  const existing = await findMarker(executor, input.repositoryId, input.seedKey);
-  if (existing) {
-    await executor.execute(`UPDATE bootstrap_markers SET resource_kind = :resource_kind, resource_id = :resource_id,
-      source_digest = :source_digest, source_revision = :source_revision, state = :state, updated_at = :updated_at
-      WHERE id = :id`, { resource_kind: input.resourceKind, resource_id: input.resourceId, source_digest: input.sourceDigest,
-      source_revision: input.sourceRevision ?? null, state: input.state, updated_at: now, id: existing.id });
-    return { ...existing, ...{ resourceKind: input.resourceKind, resourceId: input.resourceId, sourceDigest: input.sourceDigest,
-      sourceRevision: input.sourceRevision ?? null, state: input.state, updatedAt: now } } as BootstrapMarker;
-  }
-  const id = createId();
-  await executor.execute(`INSERT INTO bootstrap_markers(
-      id, repository_id, seed_key, resource_kind, resource_id, source_digest, source_revision, state, created_at, updated_at
-    ) VALUES (:id, :repository_id, :seed_key, :resource_kind, :resource_id, :source_digest, :source_revision, :state, :created_at, :updated_at)`, {
-    id, repository_id: input.repositoryId, seed_key: input.seedKey, resource_kind: input.resourceKind,
-    resource_id: input.resourceId, source_digest: input.sourceDigest, source_revision: input.sourceRevision ?? null,
-    state: input.state, created_at: now, updated_at: now,
+  return executor.data.putMarker({
+    id: createId(),
+    repositoryId: input.repositoryId,
+    seedKey: input.seedKey,
+    resourceKind: input.resourceKind,
+    resourceId: input.resourceId,
+    sourceDigest: input.sourceDigest,
+    sourceRevision: input.sourceRevision ?? null,
+    state: input.state,
+    now: isoNow(),
   });
-  return { id, repositoryId: input.repositoryId, seedKey: input.seedKey, resourceKind: input.resourceKind,
-    resourceId: input.resourceId, sourceDigest: input.sourceDigest, sourceRevision: input.sourceRevision ?? null,
-    state: input.state, createdAt: now, updatedAt: now } as BootstrapMarker;
 }
 
-export async function bumpRepository(executor: ControlPlaneExecutor | ControlPlaneTransaction, repositoryId: string) {
-  const result = await executor.execute(`UPDATE repositories SET revision = revision + 1, updated_at = :updated_at WHERE id = :id`, { id: repositoryId, updated_at: isoNow() });
-  if (!result.rowsAffected) notFound('Repository', repositoryId);
+export async function bumpRepository(executor: ControlPlaneDb | ControlPlaneTransaction, repositoryId: string) {
+  const bumped = await executor.data.bumpRepository(repositoryId, isoNow());
+  if (!bumped) notFound('Repository', repositoryId);
 }
 
 export function assertBindingPositions(positions: number[] | undefined, field: string) {
@@ -142,12 +124,12 @@ export function assertBindingPositions(positions: number[] | undefined, field: s
   }
 }
 
-export function isEnabled(row: Row, key = 'enabled') {
+export function isEnabled(row: PgRow, key = 'enabled') {
   return booleanValue(row, key);
 }
 
-export function readRequestOptions(row: Row) {
+export function readRequestOptions(row: PgRow) {
   return jsonValue<Record<string, string | number | boolean>>(row, 'request_options_json', {});
 }
 
-export type ControlPlaneDbExecutor = ControlPlaneExecutor;
+export type ControlPlaneDbExecutor = ControlPlaneDb;

@@ -21,6 +21,8 @@ import { withRuntimeLock } from '../migration/runtime-lock.ts';
 import { publicSetupInfo } from './public-setup.ts';
 import { decodeStandardSigningToken, normalizeNoteHook, verifyLegacyToken, verifyStandardSignature } from '../scm/gitlab/webhook.ts';
 import type { ScmInboundReader } from '../scm/types.ts';
+import { hasConfiguredDatabaseUrl, isTestRuntime } from '../db/pool.ts';
+import { requireDatabaseUrl } from '../config/env.ts';
 
 export interface ServerConfig {
   webhookSecret?: string;
@@ -61,6 +63,9 @@ const frontendContentTypes: Record<string, string> = {
 
 export function buildServer(config: ServerConfig, github: GitHubReader | undefined, logger = false,
   onComment?: (comment: HumanReply) => Promise<void>) {
+  if (!isTestRuntime() && !hasConfiguredDatabaseUrl()) {
+    requireDatabaseUrl();
+  }
   for (const endpoint of config.gitlabWebhooks ?? []) {
     if (endpoint.webhookMode === 'signing') decodeStandardSigningToken(endpoint.webhookSecret);
   }

@@ -4,9 +4,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Memory } from '@mastra/memory';
-import { LibSQLStore } from '@mastra/libsql';
-import { pathToFileURL } from 'node:url';
+import { getInMemoryPrMemoryStore, prThreadId } from '../src/harness/pr-memory.ts';
 import {
   bootstrapControlPlane,
   createCommand,
@@ -32,7 +30,6 @@ import { reconcileDeadActiveRuns } from '../src/runner/pr-claim.ts';
 import { inspectRunnablePrWork } from '../src/runner/runnable.ts';
 import { patchpawPaths } from '../src/config/paths.ts';
 import { createTaskSession } from '../src/harness/runtime.ts';
-import { prMemoryPath, prThreadId } from '../src/harness/pr-memory.ts';
 import { Trace } from '../src/harness/trace.ts';
 import { buildTraceProjection } from '../src/observability/trace-projection.ts';
 import { readStateForRun } from '../src/observability/run-reader.ts';
@@ -559,32 +556,32 @@ test('PR memory isolates concurrent read-only runs and merges completed blocks w
   const root = await mkdtemp(join(tmpdir(), 'patchpaw-pr-mem-iso-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const memoryRoot = join(root, 'memory');
-  const pr = { root: memoryRoot, repo: 'Owner/Repo', number: 12 };
+  const store = getInMemoryPrMemoryStore(memoryRoot);
+  const pr = { root: memoryRoot, repo: 'Owner/Repo', number: 12, store };
   const threadId = prThreadId(pr.repo, pr.number);
 
-  // Seed initial canonical history.
-  await mkdir(memoryRoot, { recursive: true });
-  const canonical = prMemoryPath(memoryRoot, pr.repo, pr.number);
-  const seedStore = new LibSQLStore({ id: 'seed', url: pathToFileURL(canonical).href });
-  const seedMem = new Memory({
-    storage: seedStore,
-    options: { lastMessages: 100, semanticRecall: false, workingMemory: { enabled: false }, generateTitle: false },
-  });
-  await seedMem.saveThread({
-    thread: { id: threadId, resourceId: threadId, title: 'seed', createdAt: new Date(1_700_000_000_000), updatedAt: new Date(1_700_000_000_000) },
-  });
-  await seedMem.saveMessages({
+  // Seed initial canonical history via Option A logical snapshot store.
+  await store.commitSession({
+    threadId,
+    repoNormalized: 'owner/repo',
+    prNumber: 12,
+    runId: 'seed-run',
+    baseGeneration: 1,
+    baseHistoryVersion: 0,
     messages: [{
-      id: 'seed-msg-1',
-      threadId,
-      resourceId: threadId,
+      turnIndex: 1,
+      stepIndex: 0,
       role: 'user',
-      createdAt: new Date(1_700_000_000_000),
-      content: { format: 2, parts: [{ type: 'text', text: 'seed-baseline-context' }] },
+      contentJson: {
+        id: 'seed-msg-1',
+        threadId,
+        resourceId: threadId,
+        role: 'user',
+        createdAt: new Date(1_700_000_000_000).toISOString(),
+        content: { format: 2, parts: [{ type: 'text', text: 'seed-baseline-context' }] },
+      },
     }],
   });
-  await seedMem.settled();
-  await seedStore.close();
 
   const old = { key: process.env.ZAI_API_KEY, url: process.env.ZAI_BASE_URL };
   process.env.ZAI_API_KEY = 'fixture';

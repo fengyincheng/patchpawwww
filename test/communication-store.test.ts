@@ -9,10 +9,9 @@ import { enqueueCommentDelivery } from '../src/runner/outbound.ts';
 const input = (root: string, key: string) => ({ root, repo: 'owner/repo', prNumber: 7, purpose: 'conversation_reply',
   semanticKey: key, body: key, mentions: ['owner'], botLogin: 'patchpawwww[bot]' });
 
-test('communication schema is idempotent, local WAL is active, and runtime enqueue creates no file queue', async () => {
+test('communication schema is idempotent and runtime enqueue creates no file queue', async () => {
   const root = await mkdtemp(join(tmpdir(), 'patchpaw-store-'));
   const first = await openCommunicationStore(root);
-  assert.equal((await first.execute('PRAGMA journal_mode')).rows[0].journal_mode, 'wal');
   assert.equal(await first.getMeta('schema_version'), COMMUNICATION_SCHEMA_VERSION);
   await first.close();
   const second = await openCommunicationStore(root);
@@ -24,7 +23,7 @@ test('communication schema is idempotent, local WAL is active, and runtime enque
   await assert.rejects(readdir(join(root, 'var/outbox')), { code: 'ENOENT' });
 });
 
-test('semantic uniqueness and concurrent claims are enforced by SQLite', async () => {
+test('semantic uniqueness and concurrent claims are enforced', async () => {
   const root = await mkdtemp(join(tmpdir(), 'patchpaw-store-'));
   const enqueued = await Promise.all(Array.from({ length: 20 }, () => enqueueCommentDelivery(input(root, 'same'))));
   assert.equal(new Set(enqueued.map(value => value.item.delivery_id)).size, 1);

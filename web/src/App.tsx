@@ -26,12 +26,14 @@ import {
   type SkillPayload,
 } from './api.js';
 import { I18nProvider, useI18n, type MessageKey } from './i18n.js';
+import { RepoMemory } from './RepoMemory.js';
+import { GlobalPermissions, RepoPermissions } from './RepoPermissions.js';
 import { TraceStudio } from './TraceStudio.js';
 import { GlobalWorkflowOverview, RepoWorkflowStudio } from './WorkflowStudio.js';
 
-type Section = 'repositories' | 'traces' | 'public-prompts' | 'public-skills' | 'models' | 'workflow' | 'settings';
-type RepoTab = 'overview' | 'prompts' | 'skills' | 'commands' | 'conversation' | 'workflow';
-type Route = { section: Section; repo?: string; tab?: RepoTab; runId?: string };
+type Section = 'repositories' | 'traces' | 'public-prompts' | 'public-skills' | 'models' | 'workflow' | 'permissions' | 'settings';
+type RepoTab = 'overview' | 'prompts' | 'skills' | 'commands' | 'conversation' | 'workflow' | 'permissions' | 'memory';
+type Route = { section: Section; repo?: string; tab?: RepoTab; runId?: string; repoFilter?: string };
 type Theme = 'light' | 'dark';
 type Tone = 'accent' | 'sage' | 'slate' | 'ochre' | 'plum' | 'danger' | 'neutral';
 type IconName =
@@ -105,7 +107,10 @@ function parseRoute(): Route {
     return {
       section: 'repositories',
       repo,
-      tab: tab && ['overview', 'prompts', 'skills', 'commands', 'conversation', 'workflow'].includes(tab) ? tab : 'commands',
+      tab:
+        tab && ['overview', 'prompts', 'skills', 'commands', 'conversation', 'workflow', 'permissions', 'memory'].includes(tab)
+          ? tab
+          : 'commands',
     };
   }
   if (parts[0] === 'traces') {
@@ -117,12 +122,14 @@ function parseRoute(): Route {
         /* malformed deep link handled gracefully */
       }
     }
-    return { section: 'traces', ...(runId ? { runId } : {}) };
+    const params = new URLSearchParams(window.location.search);
+    const repoFilter = params.get('repo') || undefined;
+    return { section: 'traces', ...(runId ? { runId } : {}), ...(repoFilter ? { repoFilter } : {}) };
   }
   const section = parts[0] as Section | undefined;
   return {
     section:
-      section && ['repositories', 'traces', 'public-prompts', 'public-skills', 'models', 'workflow', 'settings'].includes(section)
+      section && ['repositories', 'traces', 'public-prompts', 'public-skills', 'models', 'workflow', 'permissions', 'settings'].includes(section)
         ? section
         : 'repositories',
   };
@@ -785,6 +792,7 @@ function Console({
     { href: '/public-skills', active: route.section === 'public-skills', icon: 'spark', label: t('publicSkills') },
     { href: '/models', active: route.section === 'models', icon: 'cube', label: t('models') },
     { href: '/workflow', active: route.section === 'workflow', icon: 'workflow', label: t('workflow') },
+    { href: '/permissions', active: route.section === 'permissions', icon: 'lock', label: t('globalPermissionsNav') },
     { href: '/settings', active: route.section === 'settings', icon: 'gear', label: t('settings') },
   ];
 
@@ -948,6 +956,7 @@ function Console({
         {route.section === 'traces' ? (
           <TraceStudio
             initialRunId={route.runId}
+            initialRepo={route.repoFilter}
             onSelectRunId={runId => window.history.replaceState({}, '', `/traces/${encodeURIComponent(runId)}`)}
             onToast={setToast}
           />
@@ -982,6 +991,8 @@ function Console({
             onOpenTrace={runId => go(`/traces/${encodeURIComponent(runId)}`)}
             onToast={setToast}
           />
+        ) : route.section === 'permissions' ? (
+          <GlobalPermissions onToast={setToast} />
         ) : (
           <SettingsPage session={session} setup={setup} theme={theme} setTheme={setTheme} onLogout={onLogout} />
         )}
@@ -1264,6 +1275,8 @@ function RepositoryPage({
   const tabs: Array<[RepoTab, string]> = [
     ['commands', t('commandStudio')],
     ['workflow', t('workflow')],
+    ['permissions', t('permissionsTab')],
+    ['memory', t('memoryTab')],
     ['prompts', t('repositoryPrompts')],
     ['skills', t('repositorySkills')],
     ['conversation', t('conversationProfile')],
@@ -1313,6 +1326,24 @@ function RepositoryPage({
           repository={current}
           onToast={onToast}
           onOpenTrace={runId => go(`/traces/${encodeURIComponent(runId)}`)}
+        />
+      )}
+      {tab === 'permissions' && (
+        <RepoPermissions
+          repo={repoKey}
+          repository={current}
+          onOpenGlobalPermissions={() => go('/permissions')}
+          onToast={onToast}
+        />
+      )}
+      {tab === 'memory' && (
+        <RepoMemory
+          repo={repoKey}
+          repository={current}
+          onToast={onToast}
+          onOpenTrace={runId =>
+            go(runId ? `/traces/${encodeURIComponent(runId)}` : `/traces?repo=${encodeURIComponent(current.full_name)}`)
+          }
         />
       )}
       {tab === 'conversation' && <ConversationProfilePage repo={repoKey} onToast={onToast} />}
@@ -1438,6 +1469,56 @@ function RepositoryOverview({
             }}
           >
             {t('editProfile')}
+          </Button>
+        </div>
+      </section>
+
+      <div className="two-col">
+        <section className="card">
+          <div className="card-head">
+            <div>
+              <h2>{t('overviewAccessTitle')}</h2>
+              <p>{t('overviewAccessDesc')}</p>
+            </div>
+            <Button
+              variant="secondary"
+              icon="arrow"
+              onClick={() => go(`/repositories/${encodeURIComponent(repoKey)}/permissions`)}
+            >
+              {t('openPermissions')}
+            </Button>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <div>
+              <h2>{t('overviewMemoryTitle')}</h2>
+              <p>{t('overviewMemoryDesc')}</p>
+            </div>
+            <Button
+              variant="secondary"
+              icon="arrow"
+              onClick={() => go(`/repositories/${encodeURIComponent(repoKey)}/memory`)}
+            >
+              {t('openMemory')}
+            </Button>
+          </div>
+        </section>
+      </div>
+
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2>{t('overviewTraceTitle')}</h2>
+            <p>{t('overviewTraceDesc')}</p>
+          </div>
+          <Button
+            variant="secondary"
+            icon="trace"
+            onClick={() => go(`/traces?repo=${encodeURIComponent(repository.full_name)}`)}
+          >
+            {t('openTraces')}
           </Button>
         </div>
       </section>
@@ -1965,16 +2046,124 @@ function providerFlowTone(type: Provider['type'] | undefined): string {
   }
 }
 
+function parseEmbeddingPayload(
+  enabled: boolean | undefined,
+  model: string | null | undefined,
+  dimText: string,
+  baseUrl: string | null | undefined,
+  invalidMsg: string,
+): {
+  embedding_enabled: boolean;
+  embedding_model: string | null;
+  embedding_dimension: number | null;
+  embedding_base_url: string | null;
+} {
+  const trimmedDim = dimText.trim();
+  let embedding_dimension: number | null = null;
+  if (trimmedDim !== '') {
+    const parsed = Number(trimmedDim);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new Error(invalidMsg);
+    }
+    embedding_dimension = parsed;
+  }
+  return {
+    embedding_enabled: Boolean(enabled),
+    embedding_model: model?.trim() || null,
+    embedding_dimension,
+    embedding_base_url: baseUrl?.trim() || null,
+  };
+}
+
+function ProviderEmbeddingFields({
+  enabled,
+  model,
+  dimensionText,
+  baseUrl,
+  onChangeEnabled,
+  onChangeModel,
+  onChangeDimensionText,
+  onChangeBaseUrl,
+}: {
+  enabled: boolean;
+  model: string;
+  dimensionText: string;
+  baseUrl: string;
+  onChangeEnabled: (next: boolean) => void;
+  onChangeModel: (next: string) => void;
+  onChangeDimensionText: (next: string) => void;
+  onChangeBaseUrl: (next: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="embedding-config-box">
+      <div className="section-title">
+        <div>
+          <h3>{t('embeddingHeading')}</h3>
+          <p>{t('embeddingDescription')}</p>
+        </div>
+        <label className="switch-line">
+          <input type="checkbox" checked={enabled} onChange={event => onChangeEnabled(event.target.checked)} />
+          <span className="switch" />
+          <span>{enabled ? t('enabledShort') : t('disabledShort')}</span>
+        </label>
+      </div>
+      <p className="field-hint">{t('embeddingEnabledDesc')}</p>
+      <div className="form-grid">
+        <Field label={t('embeddingModel')} hint={t('embeddingModelHint')}>
+          <TextInput
+            className="mono"
+            value={model}
+            onChange={event => onChangeModel(event.target.value)}
+            placeholder="text-embedding-3-small"
+          />
+        </Field>
+        <Field label={t('embeddingDimension')} hint={t('embeddingDimensionHint')}>
+          <TextInput
+            className="mono"
+            type="number"
+            min={1}
+            step={1}
+            value={dimensionText}
+            onChange={event => onChangeDimensionText(event.target.value)}
+            placeholder="1536"
+          />
+        </Field>
+      </div>
+      <Field label={t('embeddingBaseUrl')} hint={t('embeddingBaseUrlHint')}>
+        <TextInput
+          className="mono"
+          type="url"
+          value={baseUrl}
+          onChange={event => onChangeBaseUrl(event.target.value)}
+          placeholder="https://api.example.com/v1"
+        />
+      </Field>
+    </div>
+  );
+}
+
 function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
   const { t, count } = useI18n();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [selectedId, setSelectedId] = useState<string>();
   const [creatingNew, setCreatingNew] = useState(false);
   const [draft, setDraft] = useState<ProviderPayload>();
+  const [draftDimText, setDraftDimText] = useState('');
   const [credential, setCredential] = useState('');
   const [newModel, setNewModel] = useState<ModelPayload>({ model_identifier: '', display_name: '', enabled: true });
   const [editingModels, setEditingModels] = useState<Record<string, ModelPayload>>({});
-  const [newProvider, setNewProvider] = useState<ProviderPayload>({ type: 'zhipu', display_name: '', base_url: '', enabled: true });
+  const [newProvider, setNewProvider] = useState<ProviderPayload>({
+    type: 'zhipu',
+    display_name: '',
+    base_url: '',
+    embedding_enabled: false,
+    embedding_model: null,
+    embedding_dimension: null,
+    embedding_base_url: null,
+    enabled: true,
+  });
+  const [newDimText, setNewDimText] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
@@ -2002,9 +2191,20 @@ function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
   useEffect(() => {
     if (!provider) {
       setDraft(undefined);
+      setDraftDimText('');
       return;
     }
-    setDraft({ type: provider.type, display_name: provider.display_name, base_url: provider.base_url, enabled: provider.enabled });
+    setDraft({
+      type: provider.type,
+      display_name: provider.display_name,
+      base_url: provider.base_url,
+      embedding_enabled: Boolean(provider.embedding_enabled),
+      embedding_model: provider.embedding_model ?? null,
+      embedding_dimension: provider.embedding_dimension ?? null,
+      embedding_base_url: provider.embedding_base_url ?? null,
+      enabled: provider.enabled,
+    });
+    setDraftDimText(provider.embedding_dimension != null ? String(provider.embedding_dimension) : '');
     setCredential('');
     setEditingModels(
       Object.fromEntries(
@@ -2019,10 +2219,23 @@ function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
   const saveProvider = async (event: FormEvent) => {
     event.preventDefault();
     if (!provider || !draft) return;
+    let embeddingPayload: ReturnType<typeof parseEmbeddingPayload>;
+    try {
+      embeddingPayload = parseEmbeddingPayload(
+        draft.embedding_enabled,
+        draft.embedding_model,
+        draftDimText,
+        draft.embedding_base_url,
+        t('embeddingDimensionInvalid'),
+      );
+    } catch (err) {
+      setError(err);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
-      const saved = await adminApi.updateProvider(provider, draft);
+      const saved = await adminApi.updateProvider(provider, { ...draft, ...embeddingPayload });
       setProviders(previous => previous.map(item => (item.id === saved.id ? { ...item, ...saved, models: item.models } : item)));
       onToast(t('providerSettingsSaved'));
     } catch (err) {
@@ -2034,14 +2247,37 @@ function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
 
   const createProvider = async (event: FormEvent) => {
     event.preventDefault();
+    let embeddingPayload: ReturnType<typeof parseEmbeddingPayload>;
+    try {
+      embeddingPayload = parseEmbeddingPayload(
+        newProvider.embedding_enabled,
+        newProvider.embedding_model,
+        newDimText,
+        newProvider.embedding_base_url,
+        t('embeddingDimensionInvalid'),
+      );
+    } catch (err) {
+      setError(err);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
-      const saved = await adminApi.createProvider(newProvider);
+      const saved = await adminApi.createProvider({ ...newProvider, ...embeddingPayload });
       setProviders(previous => [...previous, saved]);
       setSelectedId(saved.id);
       setCreatingNew(false);
-      setNewProvider({ type: 'zhipu', display_name: '', base_url: '', enabled: true });
+      setNewProvider({
+        type: 'zhipu',
+        display_name: '',
+        base_url: '',
+        embedding_enabled: false,
+        embedding_model: null,
+        embedding_dimension: null,
+        embedding_base_url: null,
+        enabled: true,
+      });
+      setNewDimText('');
       onToast(t('providerAdded'));
     } catch (err) {
       setError(err);
@@ -2224,6 +2460,7 @@ function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
                 <span className="index-sub">
                   {count(item.models?.length ?? 0, 'model', 'modelsPlural')} ·{' '}
                   {item.credential_configured ? t('credentialConfigured') : t('credentialMissing')}
+                  {item.embedding_enabled ? ` · ${t('embeddingConfiguredShort')}` : ''}
                 </span>
               </button>
             ))
@@ -2278,6 +2515,16 @@ function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
                     required
                   />
                 </Field>
+                <ProviderEmbeddingFields
+                  enabled={Boolean(newProvider.embedding_enabled)}
+                  model={newProvider.embedding_model ?? ''}
+                  dimensionText={newDimText}
+                  baseUrl={newProvider.embedding_base_url ?? ''}
+                  onChangeEnabled={next => setNewProvider(previous => ({ ...previous, embedding_enabled: next }))}
+                  onChangeModel={next => setNewProvider(previous => ({ ...previous, embedding_model: next }))}
+                  onChangeDimensionText={setNewDimText}
+                  onChangeBaseUrl={next => setNewProvider(previous => ({ ...previous, embedding_base_url: next }))}
+                />
                 {Boolean(error) && (
                   <div className="form-error" role="alert">
                     {error instanceof Error ? error.message : t('changeCouldNotBeSaved')}
@@ -2334,6 +2581,16 @@ function ModelsPage({ onToast }: { onToast: (message: string) => void }) {
                     />
                   </Field>
                 </div>
+                <ProviderEmbeddingFields
+                  enabled={Boolean(draft.embedding_enabled)}
+                  model={draft.embedding_model ?? ''}
+                  dimensionText={draftDimText}
+                  baseUrl={draft.embedding_base_url ?? ''}
+                  onChangeEnabled={next => setDraft({ ...draft, embedding_enabled: next })}
+                  onChangeModel={next => setDraft({ ...draft, embedding_model: next })}
+                  onChangeDimensionText={setDraftDimText}
+                  onChangeBaseUrl={next => setDraft({ ...draft, embedding_base_url: next })}
+                />
                 <div>
                   <Button type="submit" variant="primary" icon="save" disabled={busy}>
                     {busy ? t('saving') : t('saveProvider')}

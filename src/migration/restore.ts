@@ -1,23 +1,46 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile, chmod } from 'node:fs/promises';
+import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { createClient } from '@libsql/client';
-import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { requireDatabaseUrl } from '../config/env.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import { withRuntimeLock } from './runtime-lock.ts';
-import { RUNTIME_BACKUP_SCHEMA_VERSION, type RuntimeBackupDatabase, type RuntimeBackupFile, type RuntimeBackupReport } from './backup.ts';
+import { RUNTIME_BACKUP_SCHEMA_VERSION, type RuntimeBackupFile, type RuntimeBackupReport } from './backup.ts';
 
+const execFileAsync = promisify(execFile);
 const durablePaths = ['data/state', 'data/outbox', 'runs', 'snapshots', 'secrets/scm', 'secrets/scm-webhook'] as const;
+
+export type PgRestoreRunner = (databaseUrl: string, dumpFile: string) => Promise<void>;
 
 export interface RuntimeRestoreReport {
   schema_version: typeof RUNTIME_BACKUP_SCHEMA_VERSION;
   runtime_home: string;
   backup_path: string;
-  restored_databases: string[];
-  removed_databases: string[];
+  restored_database: string;
   restored_paths: string[];
   removed_paths: string[];
   previous_runtime_path: string;
+}
+
+async function defaultPgRestoreRunner(databaseUrl: string, dumpFile: string): Promise<void> {
+  try {
+    await execFileAsync('pg_restore', [
+      '--clean',
+      '--if-exists',
+      '--no-owner',
+      '--no-privileges',
+      '--dbname',
+      databaseUrl,
+      dumpFile,
+    ], { maxBuffer: 10 * 1024 * 1024 });
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { stderr?: string };
+    if (err.code === 'ENOENT') {
+      throw new Error('pg_restore binary was not found in PATH; install postgresql-client to restore backups.');
+    }
+    throw new Error(`pg_restore failed: ${err.stderr?.trim() || err.message}`);
+  }
 }
 
 async function exists(path: string) {
@@ -53,24 +76,20 @@ function inside(root: string, path: string) {
   return resolvedPath;
 }
 
-async function verifyDatabase(backupRoot: string, database: RuntimeBackupDatabase) {
-  if (!database.exists) return;
-  if (!database.backup || !database.sha256 || !database.source_snapshot || !database.source_snapshot_sha256
-    || database.backup_integrity !== 'ok') {
-    throw new Error(`Runtime backup database evidence is incomplete: ${database.relative_path}`);
+async function verifyPgDump(backupRoot: string, manifest: RuntimeBackupReport) {
+  const dump = manifest.pg_dump;
+  if (!dump || dump.format !== 'custom' || !dump.file || !dump.sha256 || !Number.isSafeInteger(dump.bytes)) {
+    throw new Error('Runtime backup pg_dump evidence is incomplete');
   }
-  const backup = inside(backupRoot, join(backupRoot, safeRelative(database.backup, 'database backup')));
-  if (await sha256(backup) !== database.sha256) throw new Error(`Runtime backup hash mismatch: ${database.backup}`);
-  const snapshot = inside(backupRoot, join(backupRoot, safeRelative(database.source_snapshot, 'source snapshot')));
-  if (await sha256(snapshot) !== database.source_snapshot_sha256
-    || database.source_snapshot_sha256 !== database.sha256) throw new Error(`Runtime backup snapshot hash mismatch: ${database.relative_path}`);
-  for (const [path, label] of [[snapshot, 'source snapshot'], [backup, 'backup']] as const) {
-    const client = createClient({ url: pathToFileURL(path).href, timeout: 5000 });
-    try {
-      const integrity = String((await client.execute('PRAGMA integrity_check')).rows[0]?.integrity_check ?? '');
-      if (integrity !== 'ok') throw new Error(`Runtime backup ${label} integrity check failed: ${database.relative_path}`);
-    } finally { client.close(); }
+  const dumpPath = inside(backupRoot, join(backupRoot, safeRelative(dump.file, 'pg_dump backup')));
+  if (!await exists(dumpPath)) {
+    throw new Error(`Runtime backup pg_dump file is missing: ${dump.file}`);
   }
+  const info = await stat(dumpPath);
+  if (info.size !== dump.bytes || await sha256(dumpPath) !== dump.sha256) {
+    throw new Error(`Runtime backup pg_dump hash or size mismatch: ${dump.file}`);
+  }
+  return dumpPath;
 }
 
 async function readManifest(backupPath: string): Promise<RuntimeBackupReport> {
@@ -79,7 +98,7 @@ async function readManifest(backupPath: string): Promise<RuntimeBackupReport> {
   try { value = JSON.parse(await readFile(manifestPath, 'utf8')) as RuntimeBackupReport; }
   catch (error) { throw new Error(`Cannot read runtime backup manifest: ${(error as Error).message}`); }
   if (value.schema_version !== RUNTIME_BACKUP_SCHEMA_VERSION || value.backup_path !== backupPath
-    || !Array.isArray(value.active_workers) || !Array.isArray(value.databases)
+    || !Array.isArray(value.active_workers) || !value.pg_dump
     || !Array.isArray(value.copied_paths) || !Array.isArray(value.missing_paths) || !Array.isArray(value.files)) {
     throw new Error('Unsupported or malformed runtime backup manifest');
   }
@@ -105,7 +124,7 @@ async function durableFileRecords(root: string, relativeRoot: string): Promise<R
   const records: RuntimeBackupFile[] = [];
   for (const entry of await readdir(root, { withFileTypes: true })) {
     const path = join(root, entry.name);
-    const relativePath = join(relativeRoot, entry.name);
+    const relativePath = `${relativeRoot}/${entry.name}`;
     if (entry.isDirectory()) records.push(...await durableFileRecords(path, relativePath));
     else if (entry.isFile()) records.push({ path: relativePath, bytes: (await stat(path)).size, sha256: await sha256(path) });
     else throw new Error(`Unsupported durable runtime entry in restore: ${path}`);
@@ -150,13 +169,6 @@ async function verifyDurableFiles(backupRoot: string, copied: Set<string>, files
   }
 }
 
-function databaseTarget(runtimeHome: string, database: RuntimeBackupDatabase) {
-  const rel = safeRelative(database.relative_path, 'database source');
-  if (rel === 'data/communication.db' || rel === 'data/control-plane.db'
-    || /^data\/memory\/[^/]+\.db$/.test(rel)) return inside(runtimeHome, join(runtimeHome, rel));
-  throw new Error(`Runtime backup contains an unsupported database path: ${rel}`);
-}
-
 interface ArchivedPath { target: string; archived: string }
 
 async function moveToArchive(target: string, archiveRoot: string, relativeTarget: string): Promise<ArchivedPath | undefined> {
@@ -174,35 +186,24 @@ async function stageCopy(source: string, stagingRoot: string, relativeTarget: st
   return staged;
 }
 
-/** Restore durable state, control-plane data, and the explicitly included SCM secret slots. */
-export async function restoreRuntime(options: { runtimeHome: string; backupPath: string }): Promise<RuntimeRestoreReport> {
+/** Restore durable state, SCM secret slots, and PostgreSQL database via pg_restore. */
+export async function restoreRuntime(options: {
+  runtimeHome: string;
+  backupPath: string;
+  databaseUrl?: string;
+  pgRestoreRunner?: PgRestoreRunner;
+}): Promise<RuntimeRestoreReport> {
   const runtimeHome = resolve(options.runtimeHome);
   const backupPath = resolve(options.backupPath);
+  const databaseUrl = requireDatabaseUrl(options.databaseUrl);
+  const runRestore = options.pgRestoreRunner ?? defaultPgRestoreRunner;
+
   return withRuntimeLock(runtimeHome, 'exclusive', true, async () => {
     const manifest = await readManifest(backupPath);
     if (manifest.active_workers.length) throw new Error('Runtime backup records active workers; refusing restore');
     const paths = patchpawPaths(runtimeHome);
     await rejectActiveState(join(backupPath, 'files', 'data', 'state'));
-
-    const databases = new Map<string, RuntimeBackupDatabase>();
-    let communicationSeen = false;
-    let controlPlaneSeen = false;
-    for (const database of manifest.databases) {
-      const target = databaseTarget(runtimeHome, database);
-      const rel = portableRelative(runtimeHome, target);
-      if (databases.has(rel)) throw new Error(`Duplicate database in runtime backup manifest: ${rel}`);
-      databases.set(rel, database);
-      communicationSeen ||= rel === 'data/communication.db';
-      controlPlaneSeen ||= rel === 'data/control-plane.db';
-      if (database.exists) {
-        if (!database.backup) throw new Error(`Runtime backup database has no copy: ${rel}`);
-        await verifyDatabase(backupPath, database);
-        if (!await exists(join(backupPath, safeRelative(database.backup, 'database backup')))) {
-          throw new Error(`Runtime backup database is missing: ${database.backup}`);
-        }
-      }
-    }
-    if (!communicationSeen || !controlPlaneSeen) throw new Error('Runtime backup is missing a required database record');
+    const dumpPath = await verifyPgDump(backupPath, manifest);
 
     const copied = new Set(manifest.copied_paths.map(path => safeRelative(path, 'copied path')));
     const missing = new Set(manifest.missing_paths.map(path => safeRelative(path, 'missing path')));
@@ -220,57 +221,15 @@ export async function restoreRuntime(options: { runtimeHome: string; backupPath:
     const archiveRoot = join(paths.backups, `restore-old-${token}`);
     await mkdir(stagingRoot, { recursive: true, mode: 0o700 });
     await mkdir(archiveRoot, { recursive: true, mode: 0o700 });
-    const stagedDatabases = new Map<string, string>();
     const stagedDurable = new Map<string, string>();
     const archived: ArchivedPath[] = [];
     const installed: string[] = [];
-    const restoredDatabases: string[] = [];
-    const removedDatabases: string[] = [];
     try {
-      for (const [rel, database] of databases) {
-        if (database.exists) stagedDatabases.set(rel, await stageCopy(join(backupPath, safeRelative(database.backup!, 'database backup')), stagingRoot, rel));
-      }
       for (const path of durablePaths) {
         if (copied.has(path)) stagedDurable.set(path, await stageCopy(join(backupPath, 'files', path), stagingRoot, path));
       }
 
-      const expectedMemory = new Set([...databases.keys()].filter(path => path.startsWith('data/memory/')));
-      const currentMemory = await readdir(paths.memory, { withFileTypes: true }).catch(error => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-      });
-      const extraMemory = new Set<string>();
-      for (const entry of currentMemory) {
-        const base = entry.name.replace(/-(?:wal|shm)$/, '');
-        if (base.endsWith('.db')) extraMemory.add(base);
-      }
-      for (const base of extraMemory) {
-        const rel = `data/memory/${base}`;
-        if (expectedMemory.has(rel)) continue;
-        const target = join(paths.memory, base);
-        const previous = await moveToArchive(target, archiveRoot, rel);
-        if (previous) { archived.push(previous); removedDatabases.push(rel); }
-        for (const suffix of ['-wal', '-shm']) {
-          const previousSidecar = await moveToArchive(`${target}${suffix}`, archiveRoot, `${rel}${suffix}`);
-          if (previousSidecar) archived.push(previousSidecar);
-        }
-      }
-      for (const [rel, database] of databases) {
-        const target = join(runtimeHome, rel);
-        const previous = await moveToArchive(target, archiveRoot, rel);
-        if (previous) { archived.push(previous); database.exists ? restoredDatabases.push(rel) : removedDatabases.push(rel); }
-        for (const suffix of ['-wal', '-shm']) {
-          const previousSidecar = await moveToArchive(`${target}${suffix}`, archiveRoot, `${rel}${suffix}`);
-          if (previousSidecar) archived.push(previousSidecar);
-        }
-        const staged = stagedDatabases.get(rel);
-        if (staged) {
-          await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-          await rename(staged, target);
-          installed.push(target);
-          await chmod(target, 0o600);
-        }
-      }
+      await runRestore(databaseUrl, dumpPath);
 
       const restoredPaths: string[] = [];
       const removedPaths: string[] = [];
@@ -287,16 +246,19 @@ export async function restoreRuntime(options: { runtimeHome: string; backupPath:
           else await chmod(target, 0o700);
         }
       }
-      await writeFile(join(archiveRoot, 'manifest.json'), `${JSON.stringify({ schema_version: 'patchpaw.runtime-restore.v1', backup_path: backupPath }, null, 2)}\n`, { mode: 0o600 });
-      return { schema_version: RUNTIME_BACKUP_SCHEMA_VERSION, runtime_home: runtimeHome, backup_path: backupPath,
-        restored_databases: restoredDatabases, removed_databases: removedDatabases,
-        restored_paths: restoredPaths, removed_paths: removedPaths, previous_runtime_path: archiveRoot };
+      await writeFile(join(archiveRoot, 'manifest.json'), `${JSON.stringify({ schema_version: 'patchpaw.runtime-restore.v2', backup_path: backupPath }, null, 2)}\n`, { mode: 0o600 });
+      return {
+        schema_version: RUNTIME_BACKUP_SCHEMA_VERSION,
+        runtime_home: runtimeHome,
+        backup_path: backupPath,
+        restored_database: manifest.pg_dump.file,
+        restored_paths: restoredPaths,
+        removed_paths: removedPaths,
+        previous_runtime_path: archiveRoot,
+      };
     } catch (error) {
       let rollbackError: unknown;
       try {
-        // Remove every newly installed path first, then restore old paths in
-        // reverse order. This keeps a failed command from leaving a mixed
-        // state; the archive remains available if rollback itself fails.
         for (const target of installed.reverse()) {
           if (!await exists(target)) continue;
           const failedPath = inside(stagingRoot, join(stagingRoot, 'failed', portableRelative(runtimeHome, target)));

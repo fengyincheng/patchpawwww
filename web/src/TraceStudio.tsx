@@ -388,10 +388,12 @@ function CodeBlock({
 
 export function TraceStudio({
   initialRunId,
+  initialRepo,
   onSelectRunId,
   onToast,
 }: {
   initialRunId?: string;
+  initialRepo?: string;
   onSelectRunId: (runId: string) => void;
   onToast: (message: string) => void;
 }) {
@@ -399,6 +401,7 @@ export function TraceStudio({
   const isZh = language === 'zh-CN';
   const locale = isZh ? 'zh-CN' : 'en-US';
 
+  const [repoFilter, setRepoFilter] = useState<string | undefined>(initialRepo);
   const [runs, setRuns] = useState<TraceRunListItem[]>([]);
   const [runsLoading, setRunsLoading] = useState(true);
   const [runsError, setRunsError] = useState<string | null>(null);
@@ -431,10 +434,10 @@ export function TraceStudio({
     setRunsLoading(true);
     setRunsError(null);
     try {
-      const list = await adminApi.runs({ limit: 150 });
+      const list = await adminApi.runs({ ...(repoFilter ? { repo: repoFilter } : {}), limit: 150 });
       setRuns(list);
       setActiveRunId(prev => {
-        if (prev) return prev;
+        if (prev && (!repoFilter || list.some(item => item.run_id === prev))) return prev;
         return list[0]?.run_id;
       });
     } catch (error) {
@@ -442,7 +445,11 @@ export function TraceStudio({
     } finally {
       setRunsLoading(false);
     }
-  }, []);
+  }, [repoFilter]);
+
+  useEffect(() => {
+    setRepoFilter(initialRepo);
+  }, [initialRepo]);
 
   useEffect(() => {
     void loadRuns();
@@ -784,9 +791,23 @@ export function TraceStudio({
               ? 'PatchPaw 会在执行 PR Review / Repair / CI / Conflict 任务时自动写入 PATCHPAW_HOME/runs/<run-id>/trace.jsonl。触发一次运行后刷新即可查看全链路追踪。'
               : 'PatchPaw writes PATCHPAW_HOME/runs/<run-id>/trace.jsonl whenever an agent run executes. Trigger a run and refresh to inspect its full trace.'}
           </p>
-          <button type="button" className="trace-tool-btn" onClick={() => void loadRuns()}>
-            {isZh ? '刷新列表' : 'Refresh'}
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="trace-tool-btn" onClick={() => void loadRuns()}>
+              {isZh ? '刷新列表' : 'Refresh'}
+            </button>
+            {repoFilter && (
+              <button
+                type="button"
+                className="trace-tool-btn"
+                onClick={() => {
+                  setRepoFilter(undefined);
+                  window.history.replaceState({}, '', '/traces');
+                }}
+              >
+                {isZh ? `清除仓库筛选 (${repoFilter})` : `Show all repos (${repoFilter})`}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -812,6 +833,19 @@ export function TraceStudio({
               </option>
             ))}
           </select>
+          {repoFilter && (
+            <button
+              type="button"
+              className="trace-tool-btn"
+              title={isZh ? '清除仓库筛选' : 'Clear repository filter'}
+              onClick={() => {
+                setRepoFilter(undefined);
+                window.history.replaceState({}, '', activeRunId ? `/traces/${encodeURIComponent(activeRunId)}` : '/traces');
+              }}
+            >
+              {repoFilter} ×
+            </button>
+          )}
           {trace?.run.model && (
             <span className="trace-model-label">
               {trace.run.model}
