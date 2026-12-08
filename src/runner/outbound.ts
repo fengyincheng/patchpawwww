@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { runtimeHomeFromCommunicationDb } from '../config/paths.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Octokit } from '@octokit/rest';
@@ -188,54 +189,74 @@ async function send(stored: StoredItem, connection: OutboundConnection) {
 export interface DeliveryAttempt { item: OutboundItem; publication: ReturnType<typeof publication> }
 type ConnectionSource = OutboundConnection | (() => Promise<OutboundConnection>);
 
+const inFlightSendingByPr = new Map<string, Promise<void>>();
+
+function outboundPrKey(root: string, repo: string, prNumber: number): string {
+  return `${resolve(root)}:${repo.toLowerCase()}:${prNumber}`;
+}
+
 export async function attemptDelivery(root: string, stored: StoredItem, source: ConnectionSource, force = false): Promise<DeliveryAttempt | undefined> {
-  return withStore(root, async store => {
-    let current = await store.getOutboundByDeliveryId(stored.item.delivery_id);
-    if (!current) return undefined;
-    if (terminal(current.item.status) || current.item.status === 'blocked') return { item: current.item, publication: publication(current.item) };
-    if (current.item.status === 'sending') {
-      const lease = Date.parse(current.item.sending_until_at ?? current.item.next_attempt_at);
-      if (!Number.isFinite(lease) || lease > Date.now()) return undefined;
-      await store.recoverExpiredSending(now());
-      current = await store.getOutboundByDeliveryId(stored.item.delivery_id);
+  let prKey: string | undefined;
+  let resolveInFlight: (() => void) | undefined;
+  let inFlightPromise: Promise<void> | undefined;
+  try {
+    return await withStore(root, async store => {
+      let current = await store.getOutboundByDeliveryId(stored.item.delivery_id);
       if (!current) return undefined;
-    }
-    if (!force && current.item.next_attempt_at > now()) return undefined;
-    const claimed = await store.claimOutbound(current.item.delivery_id, now(), new Date(Date.now() + OUTBOUND_SENDING_LEASE_MS).toISOString(), force);
-    if (!claimed) {
-      const latest = await store.getOutboundByDeliveryId(current.item.delivery_id);
-      return latest ? { item: latest.item, publication: { status: 'queued', delivery_id: latest.item.delivery_id,
-        sequence: latest.item.sequence, last_error: latest.item.last_error } } : undefined;
-    }
-    current = claimed;
-    let connection: OutboundConnection;
-    try { connection = typeof source === 'function' ? await source() : source; }
-    catch (error) {
-      const updated = isTransient(error)
-        ? await store.markOutboundRetry(current.item.delivery_id, safeError(error),
-          new Date(Date.now() + (retryAfterMs(error) ?? backoffMs(current.item.attempt_count))).toISOString())
-        : await store.markOutboundBlocked(current.item.delivery_id, safeError(error));
-      if (!updated) return undefined;
-      return { item: updated.item, publication: publication(updated.item) };
-    }
-    try {
-      const receipt = await send(current, connection);
-      const updated = await store.markOutboundDelivered(current.item.delivery_id, receipt);
-      if (!updated) return undefined;
-      return { item: updated.item, publication: publication(updated.item) };
-    } catch (error) {
-      if (error instanceof ReviewStale) {
-        await store.markOutboundStale(current.item.delivery_id, safeError(error));
-        throw error;
+      if (terminal(current.item.status) || current.item.status === 'blocked') return { item: current.item, publication: publication(current.item) };
+      if (current.item.status === 'sending') {
+        const lease = Date.parse(current.item.sending_until_at ?? current.item.next_attempt_at);
+        if (!Number.isFinite(lease) || lease > Date.now()) return undefined;
+        await store.recoverExpiredSending(now());
+        current = await store.getOutboundByDeliveryId(stored.item.delivery_id);
+        if (!current) return undefined;
       }
-      const updated = isTransient(error)
-        ? await store.markOutboundRetry(current.item.delivery_id, safeError(error), new Date(Date.now() + (retryAfterMs(error) ?? backoffMs(current.item.attempt_count))).toISOString())
-        : await store.markOutboundBlocked(current.item.delivery_id, safeError(error));
-      if (!updated) return undefined;
-      if (current.item.kind === 'review' && /Ambiguous legacy/.test((error as Error).message ?? '')) throw error;
-      return { item: updated.item, publication: publication(updated.item) };
+      if (!force && current.item.next_attempt_at > now()) return undefined;
+      const claimed = await store.claimOutbound(current.item.delivery_id, now(), new Date(Date.now() + OUTBOUND_SENDING_LEASE_MS).toISOString(), force);
+      if (!claimed) {
+        const latest = await store.getOutboundByDeliveryId(current.item.delivery_id);
+        return latest ? { item: latest.item, publication: { status: 'queued', delivery_id: latest.item.delivery_id,
+          sequence: latest.item.sequence, last_error: latest.item.last_error } } : undefined;
+      }
+      current = claimed;
+      prKey = outboundPrKey(root, current.item.repo, current.item.pr_number);
+      inFlightPromise = new Promise<void>(res => { resolveInFlight = res; });
+      inFlightSendingByPr.set(prKey, inFlightPromise);
+
+      let connection: OutboundConnection;
+      try { connection = typeof source === 'function' ? await source() : source; }
+      catch (error) {
+        const updated = isTransient(error)
+          ? await store.markOutboundRetry(current.item.delivery_id, safeError(error),
+            new Date(Date.now() + (retryAfterMs(error) ?? backoffMs(current.item.attempt_count))).toISOString())
+          : await store.markOutboundBlocked(current.item.delivery_id, safeError(error));
+        if (!updated) return undefined;
+        return { item: updated.item, publication: publication(updated.item) };
+      }
+      try {
+        const receipt = await send(current, connection);
+        const updated = await store.markOutboundDelivered(current.item.delivery_id, receipt);
+        if (!updated) return undefined;
+        return { item: updated.item, publication: publication(updated.item) };
+      } catch (error) {
+        if (error instanceof ReviewStale) {
+          await store.markOutboundStale(current.item.delivery_id, safeError(error));
+          throw error;
+        }
+        const updated = isTransient(error)
+          ? await store.markOutboundRetry(current.item.delivery_id, safeError(error), new Date(Date.now() + (retryAfterMs(error) ?? backoffMs(current.item.attempt_count))).toISOString())
+          : await store.markOutboundBlocked(current.item.delivery_id, safeError(error));
+        if (!updated) return undefined;
+        if (current.item.kind === 'review' && /Ambiguous legacy/.test((error as Error).message ?? '')) throw error;
+        return { item: updated.item, publication: publication(updated.item) };
+      }
+    });
+  } finally {
+    if (prKey && inFlightPromise && inFlightSendingByPr.get(prKey) === inFlightPromise) {
+      inFlightSendingByPr.delete(prKey);
     }
-  });
+    resolveInFlight?.();
+  }
 }
 
 export async function deliverImmediately(root: string, stored: StoredItem, connection: OutboundConnection,
@@ -243,16 +264,40 @@ export async function deliverImmediately(root: string, stored: StoredItem, conne
   let current = (await listOutbound(root)).find(value => value.item.delivery_id === stored.item.delivery_id) ?? stored;
   if (current.item.status === 'blocked') {
     await withStore(root, async store => { await store.requeueOldestBlocked(current.item.repo, current.item.pr_number); });
-    current = (await listOutbound(root)).find(value => value.item.delivery_id === stored.item.delivery_id) ?? current;
+    current = (await listOutbound(root)).find(value => value.item.delivery_id === current.item.delivery_id) ?? current;
   }
+  const prKey = outboundPrKey(root, current.item.repo, current.item.pr_number);
   let result: DeliveryAttempt | undefined;
-  for (let index = 0; index < delays.length; index++) {
-    if (index) await sleep(delays[index]);
+  let queueWaits = 0;
+  for (let index = 0; index < delays.length; ) {
+    if (index && queueWaits === 0) await sleep(delays[index]);
     result = await attemptDelivery(root, current, connection, true);
-    if (!result) continue;
+    if (!result) { index++; continue; }
     current = (await listOutbound(root)).find(value => value.item.delivery_id === current.item.delivery_id) ?? current;
     if (result.item.status === 'delivered' || result.item.status === 'blocked' || result.item.status === 'cancelled_stale') return result;
-    if (result.publication.status === 'queued') return result;
+    if (result.publication.status === 'queued') {
+      if (queueWaits < 16) {
+        const activeSending = inFlightSendingByPr.get(prKey);
+        if (activeSending) {
+          queueWaits++;
+          await activeSending.catch(() => {});
+          continue;
+        }
+        const olderBlocking = (await listOutbound(root, { repo: current.item.repo, prNumber: current.item.pr_number }))
+          .filter(value => value.item.sequence < current.item.sequence && !terminal(value.item.status));
+        const hasStalled = olderBlocking.some(value => value.item.status === 'blocked' || value.item.status === 'pending_retry');
+        const hasFreshPending = olderBlocking.some(value => value.item.status === 'pending'
+          && Date.now() - Date.parse(value.item.created_at) < 1_000);
+        if (!hasStalled && hasFreshPending) {
+          queueWaits++;
+          await sleep(20);
+          continue;
+        }
+      }
+      return result;
+    }
+    queueWaits = 0;
+    index++;
   }
   return result ?? { item: current.item, publication: publication(current.item) };
 }

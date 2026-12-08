@@ -433,7 +433,14 @@ export function createTaskSession(options: TaskOptions) {
     const result = await mastra.getAgent(task).generate(envelope.messages, { maxSteps,
       abortSignal,
       activeTools,
-      prepareStep: ({ stepNumber, systemMessages, tools }) => {
+      prepareStep: ({ stepNumber, messages, systemMessages, tools }) => {
+        const projectedStep = projector.projectRollingStepMessages(
+          messages as unknown as Array<Record<string, unknown>>,
+          { runId: options.runId },
+        );
+        const projectedMessages = projectedStep.collapsedCount > 0
+          ? (projectedStep.messages as unknown as MastraDBMessage[])
+          : undefined;
         const mergedSystemMessages = envelope.systemMessages.length > 0
           ? [...systemMessages, ...envelope.systemMessages]
           : systemMessages;
@@ -443,6 +450,7 @@ export function createTaskSession(options: TaskOptions) {
             activeTools,
             tools: Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => allowed.has(name))),
             ...(envelope.systemMessages.length > 0 ? { systemMessages: mergedSystemMessages } : {}),
+            ...(projectedMessages ? { messages: projectedMessages } : {}),
           };
         }
         const normalTools = Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => name !== 'submit_stop_report'));
@@ -451,6 +459,7 @@ export function createTaskSession(options: TaskOptions) {
           return {
             tools: normalTools,
             ...(envelope.systemMessages.length > 0 ? { systemMessages: mergedSystemMessages } : {}),
+            ...(projectedMessages ? { messages: projectedMessages } : {}),
           };
         }
         const critical = remaining <= 3;
@@ -462,7 +471,11 @@ export function createTaskSession(options: TaskOptions) {
         const guidance = convergenceInstruction(customGuidance, remaining, critical);
         trace.emit(critical ? 'budget_critical' : 'budget_warning', { task, turn: index, remaining,
           guidance_injected: Boolean(guidance), guidance_source: customGuidance?.trim() ? 'snapshot' : 'code_owned' });
-        return { tools: normalTools, systemMessages: [...mergedSystemMessages, { role: 'system', content: guidance }] };
+        return {
+          tools: normalTools,
+          systemMessages: [...mergedSystemMessages, { role: 'system', content: guidance }],
+          ...(projectedMessages ? { messages: projectedMessages } : {}),
+        };
       },
       stopWhen: () => stopping ? !!stopReport : !!options.stopSignal?.aborted || help.requested() || !!options.stopWhen?.(),
       modelSettings: { maxRetries: 0, temperature: 0.2, maxOutputTokens: outputBudget.effective },
@@ -632,6 +645,7 @@ export function createTaskSession(options: TaskOptions) {
               prepared: preparedMemory,
               runId: options.runId,
               entries: sessionEntries,
+              projector,
             });
             if (committed.committed) {
               trace.emit('pr_memory_committed', {

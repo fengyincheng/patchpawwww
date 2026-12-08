@@ -100,11 +100,19 @@ export function buildContextEnvelope(input: {
     : persistedRecords;
   const hydratedPersisted = boundedPersisted.filter(r => r.role !== 'system').map(hydrateStoredMessage);
 
-  // Project older tool outputs across persisted + prior session turns while keeping the
-  // trailing messages immediately preceding the new turn uncollapsed when small/recent.
-  const combinedHistory = [...hydratedPersisted, ...input.sessionMessages];
-  const projectedHistory = input.projector.projectMessages(
-    combinedHistory as unknown as Array<Record<string, unknown>>,
+  // Always fold oversized tool outputs in cross-run persisted history, including legacy rows
+  // stored prior to pre-persistence projection, without exempting the last persisted message.
+  const projectedPersisted = input.projector.projectMessages(
+    hydratedPersisted as unknown as Array<Record<string, unknown>>,
+    {
+      preserveTrailingMessages: 0,
+      runId: input.runId,
+    },
+  );
+
+  // Project prior turns inside the active run while preserving the most recent trailing message.
+  const projectedSession = input.projector.projectMessages(
+    input.sessionMessages as unknown as Array<Record<string, unknown>>,
     {
       preserveTrailingMessages: 1,
       runId: input.runId,
@@ -130,7 +138,8 @@ export function buildContextEnvelope(input: {
   }
 
   const envelopeMessages: MastraDBMessage[] = [
-    ...(projectedHistory.messages as unknown as MastraDBMessage[]),
+    ...(projectedPersisted.messages as unknown as MastraDBMessage[]),
+    ...(projectedSession.messages as unknown as MastraDBMessage[]),
     createUserDBMessage(input.currentPrompt, input.threadId, input.currentPromptId),
   ];
 
@@ -142,7 +151,7 @@ export function buildContextEnvelope(input: {
       recalledCount: recalled.length,
       persistedMessageCount: hydratedPersisted.length,
       sessionMessageCount: input.sessionMessages.length,
-      collapsedToolResults: projectedHistory.collapsedCount,
+      collapsedToolResults: projectedPersisted.collapsedCount + projectedSession.collapsedCount,
     },
   };
 }

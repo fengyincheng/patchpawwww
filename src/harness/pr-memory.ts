@@ -11,6 +11,7 @@ import {
 import { createEmbeddingClient, type EmbeddingClient, type EmbeddingProviderConfig } from './memory/embedding.ts';
 import { InMemoryPrMemoryStore } from './memory/in-memory-store.ts';
 import { createDefaultPostgresPrMemoryStore } from './memory/postgres-store.ts';
+import { ToolResultProjector } from './memory/projector.ts';
 import {
   estimateTokenCount,
   type CommitPrMessagesResult,
@@ -186,26 +187,34 @@ export async function commitPrMemorySession(input: {
   prepared: PreparedPrMemorySession;
   runId: string;
   entries: readonly SessionMessageEntry[];
+  projector?: ToolResultProjector;
 }): Promise<CommitPrMessagesResult> {
   const { prepared, runId, entries } = input;
   if (entries.length === 0) {
     return { committed: false, reason: 'empty' };
   }
 
+  const projector = input.projector ?? new ToolResultProjector();
   const pendingMessages: SessionPendingMessage[] = entries.map(entry => {
-    const serialized = JSON.stringify(entry.message) ?? '';
+    // Collapse oversized tool outputs before persistence so pr_messages never stores MB-scale raw tool results.
+    const projected = projector.projectGenericMessage(
+      entry.message as unknown as Record<string, unknown>,
+      { runId },
+    );
+    const persistedMessage = projected.message as unknown as MastraDBMessage;
+    const serialized = JSON.stringify(persistedMessage) ?? '';
     const contentChars = serialized.length;
     return {
-      id: entry.message.id,
+      id: persistedMessage.id,
       turnIndex: entry.turnIndex,
       stepIndex: entry.stepIndex,
-      role: normalizeMessageRole(entry.message.role),
-      contentJson: entry.message,
+      role: normalizeMessageRole(persistedMessage.role),
+      contentJson: persistedMessage,
       contentChars,
       tokenEstimate: estimateTokenCount(contentChars),
-      createdAt: entry.message.createdAt instanceof Date
-        ? entry.message.createdAt.toISOString()
-        : new Date(entry.message.createdAt ?? Date.now()).toISOString(),
+      createdAt: persistedMessage.createdAt instanceof Date
+        ? persistedMessage.createdAt.toISOString()
+        : new Date(persistedMessage.createdAt ?? Date.now()).toISOString(),
     };
   });
 

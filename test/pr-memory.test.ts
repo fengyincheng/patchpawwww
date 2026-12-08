@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
-import { prThreadId } from '../src/harness/pr-memory.ts';
+import { commitPrMemorySession, preparePrMemorySession, prThreadId } from '../src/harness/pr-memory.ts';
+import { buildContextEnvelope } from '../src/harness/memory/context-envelope.ts';
 import { InMemoryPrMemoryStore } from '../src/harness/memory/in-memory-store.ts';
 import { PostgresPrMemoryStore, type PgClientLike, type PgPoolLike } from '../src/harness/memory/postgres-store.ts';
 import { ToolResultProjector } from '../src/harness/memory/projector.ts';
@@ -669,4 +670,422 @@ test('PostgresPrMemoryStore uses FOR UPDATE, SKIP LOCKED, pgvector/fallback reca
 
   await pgStore.hardDeletePrMemory('github:owner/repo:pr:5');
   assert.ok(queries.some(q => q.sql.includes(`DELETE FROM memory_items WHERE scope_type = 'pr' AND scope_key = $1`)));
+});
+
+test('Step 1: commitPrMemorySession folds oversized tool outputs pre-persistence and buildContextEnvelope folds legacy oversized trailing persisted history', async () => {
+  const store = new InMemoryPrMemoryStore();
+  const repo = 'owner/repo';
+  const prNumber = 108;
+  const threadId = prThreadId(repo, prNumber);
+  const bigToolOutput = 'DIFF-LINE-PAYLOAD-'.repeat(4_000); // ~72 KB per tool output
+  const conclusionText = 'Final review conclusion: LGTM with 2 minor nits.';
+
+  // 1. Pre-persistence folding in commitPrMemorySession()
+  const prepared = await preparePrMemorySession({ root: '/tmp/unused', repo, number: prNumber, store }, 'review');
+  const rawBigAssistantMsg = {
+    id: 'msg-big-commit',
+    threadId,
+    resourceId: threadId,
+    role: 'assistant' as const,
+    createdAt: new Date(),
+    content: {
+      format: 2 as const,
+      parts: [
+        {
+          type: 'tool-invocation' as const,
+          toolInvocation: {
+            state: 'result' as const,
+            toolCallId: 'call-commit-1',
+            toolName: 'git_diff',
+            args: {},
+            result: bigToolOutput,
+          },
+        },
+        { type: 'text' as const, text: conclusionText },
+      ],
+      toolInvocations: [
+        {
+          state: 'result' as const,
+          toolCallId: 'call-commit-1',
+          toolName: 'git_diff',
+          args: {},
+          result: bigToolOutput,
+        },
+      ],
+    },
+  };
+
+  const commitRes = await commitPrMemorySession({
+    prepared,
+    runId: 'run-commit-fold',
+    entries: [{ turnIndex: 1, stepIndex: 0, message: rawBigAssistantMsg as any }],
+  });
+  assert.equal(commitRes.committed, true);
+
+  const afterCommit = await store.loadSnapshot({ threadId, repoNormalized: repo, prNumber });
+  assert.equal(afterCommit.messages.length, 1);
+  const storedRecord = afterCommit.messages[0]!;
+  assert.ok(storedRecord.contentChars < 10_000, `expected folded contentChars < 10000, got ${storedRecord.contentChars}`);
+  assert.ok(storedRecord.tokenEstimate < 3_000, `expected folded tokenEstimate < 3000, got ${storedRecord.tokenEstimate}`);
+  const storedSerialized = JSON.stringify(storedRecord.contentJson);
+  assert.doesNotMatch(storedSerialized, /DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-DIFF-LINE-PAYLOAD-/);
+  assert.match(storedSerialized, /__projected_tool_result/);
+  assert.match(storedSerialized, /read_back_ref/);
+  assert.match(storedSerialized, /Final review conclusion: LGTM with 2 minor nits\./);
+
+  // 2. Legacy uncompressed oversized trailing persisted record in pr_messages is folded on cross-run read
+  const legacyThreadId = prThreadId(repo, 109);
+  const hugeLegacyOutput = 'LEGACY-UNCOMPRESSED-CHUNK-'.repeat(50_000); // ~1.3 MB
+  await store.commitSession({
+    threadId: legacyThreadId,
+    repoNormalized: repo,
+    prNumber: 109,
+    runId: 'legacy-run',
+    baseGeneration: 1,
+    baseHistoryVersion: 0,
+    messages: [
+      {
+        turnIndex: 1,
+        stepIndex: 0,
+        role: 'user',
+        contentJson: {
+          id: 'legacy-u1',
+          role: 'user',
+          createdAt: new Date().toISOString(),
+          content: { format: 2, parts: [{ type: 'text', text: '/review' }] },
+        },
+      },
+      {
+        turnIndex: 1,
+        stepIndex: 1,
+        role: 'assistant',
+        contentJson: {
+          id: 'legacy-a1',
+          role: 'assistant',
+          createdAt: new Date().toISOString(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: {
+                  state: 'result',
+                  toolCallId: 'legacy-call-1',
+                  toolName: 'mastra_workspace_read_file',
+                  args: { path: 'big.ts' },
+                  result: hugeLegacyOutput,
+                },
+              },
+              { type: 'text', text: conclusionText },
+            ],
+          },
+        },
+      },
+    ],
+  });
+
+  const legacySnapshot = await store.loadSnapshot({ threadId: legacyThreadId, repoNormalized: repo, prNumber: 109 });
+  const projector = new ToolResultProjector();
+  const envelope = buildContextEnvelope({
+    threadId: legacyThreadId,
+    snapshot: legacySnapshot,
+    sessionMessages: [], // Follow-up run starts with empty sessionMessages
+    currentPrompt: 'Follow-up question on the review',
+    projector,
+    runId: 'followup-run',
+  });
+
+  assert.equal(envelope.stats.collapsedToolResults, 1);
+  const envelopeSerialized = JSON.stringify(envelope.messages);
+  assert.ok(envelopeSerialized.length < 20_000, `expected envelope < 20KB, got ${envelopeSerialized.length}`);
+  assert.match(envelopeSerialized, /__projected_tool_result/);
+  assert.match(envelopeSerialized, /Final review conclusion: LGTM with 2 minor nits\./);
+  assert.match(envelopeSerialized, /Follow-up question on the review/);
+});
+
+test('Step 2: compact_pr_thread respects triggerTokens even when message count <= keepRecentMessages', async () => {
+  const store = new InMemoryPrMemoryStore();
+  const repo = 'owner/repo';
+  const prNumber = 208;
+  const threadId = prThreadId(repo, prNumber);
+  // Uses default keepRecentMessages = 12 and triggerTokens = 32_000.
+  const worker = new MemoryOutboxWorker({ store });
+
+  const userIntent = '/review Please inspect auth boundaries and race conditions.';
+  const reviewConclusion = 'Review complete: found 1 auth bypass and 2 timing races.';
+  const largePayload = 'Z'.repeat(160_000); // > 40,000 tokens (> 32,000 triggerTokens)
+
+  const commitRes = await store.commitSession({
+    threadId,
+    repoNormalized: repo,
+    prNumber,
+    runId: 'run-208',
+    baseGeneration: 1,
+    baseHistoryVersion: 0,
+    messages: [
+      {
+        turnIndex: 1,
+        stepIndex: 0,
+        role: 'user',
+        contentJson: {
+          id: 'u-208',
+          role: 'user',
+          createdAt: new Date().toISOString(),
+          content: { format: 2, parts: [{ type: 'text', text: userIntent }] },
+        },
+      },
+      {
+        turnIndex: 1,
+        stepIndex: 1,
+        role: 'assistant',
+        contentJson: {
+          id: 'a-208',
+          role: 'assistant',
+          createdAt: new Date().toISOString(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: {
+                  state: 'result',
+                  toolCallId: 'call-big-208',
+                  toolName: 'git_diff',
+                  args: {},
+                  result: largePayload,
+                },
+              },
+              { type: 'text', text: reviewConclusion },
+            ],
+          },
+        },
+      },
+    ],
+    enqueueOutboxJobs: [
+      {
+        jobType: 'compact_pr_thread',
+        threadId,
+        scopeType: 'pr',
+        scopeKey: threadId,
+        generation: 1,
+        payload: { thread_id: threadId, repo_normalized: repo, pr_number: prNumber, generation: 1 },
+      },
+    ],
+  });
+  assert.equal(commitRes.committed, true);
+
+  assert.equal(await worker.drain(), 1);
+  const afterCompact = await store.loadSnapshot({ threadId, repoNormalized: repo, prNumber });
+  assert.equal(afterCompact.thread.summaryThroughSeq, 2);
+  assert.ok(afterCompact.thread.summaryText && afterCompact.thread.summaryText.length > 0, 'summaryText must not be empty');
+  assert.match(afterCompact.thread.summaryText!, /inspect auth boundaries/);
+  assert.match(afterCompact.thread.summaryText!, /found 1 auth bypass and 2 timing races/);
+
+  const envelope = buildContextEnvelope({
+    threadId,
+    snapshot: afterCompact,
+    sessionMessages: [],
+    currentPrompt: 'Can you clarify the auth bypass?',
+    projector: new ToolResultProjector(),
+    runId: 'run-208-followup',
+  });
+  assert.equal(envelope.stats.summaryIncluded, true);
+  assert.equal(envelope.stats.persistedMessageCount, 0, 'summarized messages must not be re-injected');
+  assert.equal(envelope.messages.length, 1, 'only the new follow-up user prompt should remain in messages');
+  assert.equal(envelope.systemMessages.length, 1);
+  assert.match(envelope.systemMessages[0]!.content, /<pr_conversation_summary through_seq="2">/);
+  assert.match(envelope.systemMessages[0]!.content, /found 1 auth bypass and 2 timing races/);
+});
+
+test('Step 3: prepareStep rolling tool output folding collapses old steps while keeping recent steps, systemMessages, and finalText intact', async t => {
+  const projector = new ToolResultProjector({ maxBytes: 4096, excerptChars: 80 });
+  const bigA = 'STEP-A-DATA-'.repeat(600);
+  const bigB = 'STEP-B-DATA-'.repeat(600);
+  const bigC = 'STEP-C-DATA-'.repeat(600);
+  const bigD = 'STEP-D-DATA-'.repeat(600);
+
+  // 1. Direct unit check on projectRollingStepMessages with intra-message step-start boundaries
+  const userMsg = {
+    id: 'u-roll',
+    role: 'user',
+    createdAt: new Date(),
+    content: { format: 2, parts: [{ type: 'text', text: 'inspect' }] },
+  };
+  const multiStepAssistantMsg = {
+    id: 'a-roll',
+    role: 'assistant',
+    createdAt: new Date(),
+    content: {
+      format: 2,
+      parts: [
+        { type: 'tool-invocation', toolInvocation: { state: 'result', toolCallId: 'c1', toolName: 'inspect_chunk', args: {}, result: bigA } },
+        { type: 'step-start' },
+        { type: 'tool-invocation', toolInvocation: { state: 'result', toolCallId: 'c2', toolName: 'inspect_chunk', args: {}, result: bigB } },
+        { type: 'step-start' },
+        { type: 'tool-invocation', toolInvocation: { state: 'result', toolCallId: 'c3', toolName: 'inspect_chunk', args: {}, result: bigC } },
+        { type: 'step-start' },
+        { type: 'tool-invocation', toolInvocation: { state: 'result', toolCallId: 'c4', toolName: 'inspect_chunk', args: {}, result: bigD } },
+      ],
+    },
+  };
+
+  const rolled = projector.projectRollingStepMessages([userMsg, multiStepAssistantMsg], {
+    preserveRecentSteps: 2,
+    runId: 'roll-run',
+  });
+  assert.equal(rolled.collapsedCount, 2);
+  assert.equal(rolled.messages[0], userMsg, 'unmodified user message retains reference identity');
+  const rolledParts = (rolled.messages[1] as any).content.parts;
+  assert.match(String(rolledParts[0].toolInvocation.result), /__projected_tool_result/);
+  assert.match(String(rolledParts[2].toolInvocation.result), /__projected_tool_result/);
+  assert.equal(rolledParts[4].toolInvocation.result, bigC, 'recent step -2 stays uncollapsed');
+  assert.equal(rolledParts[6].toolInvocation.result, bigD, 'recent step -1 stays uncollapsed');
+
+  // 2. End-to-end multi-step execution via createTaskSession()
+  const root = await mkdtemp(join(tmpdir(), 'patchpaw-rolling-step-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new InMemoryPrMemoryStore();
+  const threadId = prThreadId('owner/repo', 308);
+  await store.commitSession({
+    threadId,
+    repoNormalized: 'owner/repo',
+    prNumber: 308,
+    runId: 'seed-308',
+    baseGeneration: 1,
+    baseHistoryVersion: 0,
+    messages: [
+      {
+        turnIndex: 1,
+        stepIndex: 0,
+        role: 'user',
+        contentJson: { id: 'seed-u', role: 'user', createdAt: new Date().toISOString(), content: { format: 2, parts: [{ type: 'text', text: 'prior' }] } },
+      },
+    ],
+  });
+  await store.updateCompactionSummary({
+    threadId,
+    generation: 1,
+    summaryText: 'Prior summary context preserved across steps.',
+    summaryThroughSeq: 1,
+  });
+
+  const old = { key: process.env.ZAI_API_KEY, url: process.env.ZAI_BASE_URL };
+  process.env.ZAI_API_KEY = 'fixture';
+  process.env.ZAI_BASE_URL = 'https://model.fixture/v1';
+  t.after(() => {
+    for (const [key, value] of [['ZAI_API_KEY', old.key], ['ZAI_BASE_URL', old.url]]) {
+      if (value === undefined) delete process.env[key!];
+      else process.env[key!] = value;
+    }
+  });
+
+  const capturedRequests: any[] = [];
+  let stepCall = 0;
+  t.mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    capturedRequests.push(body);
+    stepCall++;
+    if (stepCall <= 4) {
+      return new Response(
+        JSON.stringify({
+          id: `step-${stepCall}`,
+          model: 'fixture',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: `call_step_${stepCall}`,
+                    type: 'function',
+                    function: {
+                      name: 'read_pr_comments',
+                      arguments: JSON.stringify({ marker: `MARK-${stepCall}` }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+        }),
+        { headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: 'step-final',
+        model: 'fixture',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: 'Final multi-step conclusion.' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 },
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    );
+  });
+
+  const session = createTaskSession({
+    task: 'conversation',
+    runId: 'run-rolling-308',
+    prompt: 'Analyze PR across steps',
+    readOnly: true,
+    prMemory: { root: join(root, 'mem'), repo: 'owner/repo', number: 308, store },
+    trace: new Trace(join(root, 'trace')),
+    ws: { path: root, initialHead: '', mainSha: '', unmerged: [], mergePending: false },
+    tools: {
+      read_pr_comments: createTool({
+        id: 'read_pr_comments',
+        description: 'Return large marker output for testing rolling projection',
+        inputSchema: z.object({ marker: z.string() }),
+        execute: async ({ marker }) => `PAYLOAD-${marker}:${'X'.repeat(8_000)}:END-${marker}`,
+      }),
+    },
+  });
+
+  let turnResult;
+  try {
+    turnResult = await session.turnResult('Run 4 tool steps then summarize');
+  } finally {
+    await session.close();
+  }
+
+  assert.equal(turnResult.finalText, 'Final multi-step conclusion.');
+  assert.equal(turnResult.stepCount, 5);
+  assert.equal(capturedRequests.length, 5);
+
+  // Check systemMessages injection & submit_stop_report filtering on all steps
+  for (const req of capturedRequests) {
+    const reqJson = JSON.stringify(req.messages);
+    assert.match(reqJson, /Prior summary context preserved across steps/);
+    const toolNames = (req.tools ?? []).map((tool: any) => tool.function?.name);
+    assert.equal(toolNames.includes('submit_stop_report'), false, 'submit_stop_report must stay filtered out');
+  }
+
+  // Step 4 request (index 3, after 3 tool steps) should have MARK-1 folded, MARK-2 & MARK-3 intact
+  const req4Json = JSON.stringify(capturedRequests[3].messages);
+  assert.doesNotMatch(req4Json, /PAYLOAD-MARK-1:X{1000}/, 'step 1 output should be folded by step 4');
+  assert.match(req4Json, /__projected_tool_result/);
+  assert.match(req4Json, /PAYLOAD-MARK-2:X{1000}/, 'step 2 output should stay intact on step 4');
+  assert.match(req4Json, /PAYLOAD-MARK-3:X{1000}/, 'step 3 output should stay intact on step 4');
+
+  // Step 5 request (index 4, after 4 tool steps) should have MARK-1 & MARK-2 folded, MARK-3 & MARK-4 intact
+  const req5Json = JSON.stringify(capturedRequests[4].messages);
+  assert.doesNotMatch(req5Json, /PAYLOAD-MARK-1:X{1000}/, 'step 1 output should remain folded on step 5');
+  assert.doesNotMatch(req5Json, /PAYLOAD-MARK-2:X{1000}/, 'step 2 output should be folded by step 5');
+  assert.match(req5Json, /PAYLOAD-MARK-3:X{1000}/, 'step 3 output should stay intact on step 5');
+  assert.match(req5Json, /PAYLOAD-MARK-4:X{1000}/, 'step 4 output should stay intact on step 5');
+
+  // Persisted session messages in store should have ALL 4 tool outputs folded
+  const afterClose = await store.loadSnapshot({ threadId, repoNormalized: 'owner/repo', prNumber: 308 });
+  const persistedJson = JSON.stringify(afterClose.messages);
+  assert.doesNotMatch(persistedJson, /X{1000}/, 'persisted pr_messages must not contain raw 8KB tool outputs');
+  assert.match(persistedJson, /Final multi-step conclusion\./);
 });

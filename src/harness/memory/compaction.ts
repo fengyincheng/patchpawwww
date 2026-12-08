@@ -85,23 +85,59 @@ export function shouldScheduleCompaction(
   return totalTokens >= thresholds.triggerTokens;
 }
 
+function extractMessageParts(contentJson: unknown): unknown[] | null {
+  if (!contentJson || typeof contentJson !== 'object') return null;
+  const root = contentJson as Record<string, unknown>;
+  if ('parts' in root && Array.isArray(root.parts)) {
+    return root.parts;
+  }
+  if ('content' in root && root.content && typeof root.content === 'object') {
+    const nested = root.content as Record<string, unknown>;
+    if ('parts' in nested && Array.isArray(nested.parts)) {
+      return nested.parts;
+    }
+  }
+  return null;
+}
+
+const MAX_SUMMARY_MESSAGE_TEXT_CHARS = 2_400;
+
+function boundSummaryText(text: string, maxChars = MAX_SUMMARY_MESSAGE_TEXT_CHARS): string {
+  if (text.length <= maxChars) return text;
+  const headChars = Math.floor(maxChars * 0.35);
+  const tailChars = maxChars - headChars - 7;
+  return `${text.slice(0, headChars)}\n...\n${text.slice(-tailChars)}`;
+}
+
 function summarizeMessageText(msg: PrMessageRecord): string {
-  const content = msg.contentJson as Record<string, unknown> | null;
-  if (content && typeof content === 'object' && 'parts' in content && Array.isArray(content.parts)) {
-    const pieces: string[] = [];
-    for (const part of content.parts) {
+  const parts = extractMessageParts(msg.contentJson);
+  if (parts) {
+    const texts: string[] = [];
+    const toolCounts = new Map<string, number>();
+    for (const part of parts) {
       if (!part || typeof part !== 'object') continue;
       const rec = part as Record<string, unknown>;
       if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
-        pieces.push(rec.text.trim().slice(0, 300));
+        texts.push(rec.text.trim());
       } else if (rec.type === 'tool-invocation' && rec.toolInvocation && typeof rec.toolInvocation === 'object') {
         const inv = rec.toolInvocation as Record<string, unknown>;
-        pieces.push(`[tool:${String(inv.toolName ?? 'unknown')}]`);
+        const toolName = String(inv.toolName ?? 'unknown');
+        toolCounts.set(toolName, (toolCounts.get(toolName) ?? 0) + 1);
       }
+    }
+    const pieces: string[] = [];
+    if (toolCounts.size > 0) {
+      const toolSummary = [...toolCounts.entries()]
+        .map(([name, count]) => (count > 1 ? `${name} x${count}` : name))
+        .join(', ');
+      pieces.push(`[tools: ${toolSummary}]`);
+    }
+    if (texts.length > 0) {
+      pieces.push(boundSummaryText(texts.join('\n')));
     }
     return pieces.join(' ').trim();
   }
-  const serialized = JSON.stringify(content) ?? '';
+  const serialized = JSON.stringify(msg.contentJson) ?? '';
   return serialized.slice(0, 300);
 }
 
@@ -195,16 +231,31 @@ export class MemoryOutboxWorker {
       const snapshot = await store.loadSnapshot({ threadId, repoNormalized, prNumber });
       if (snapshot.thread.generation !== targetGeneration) return;
 
-      const keepRecent = this.options.thresholds?.keepRecentMessages ?? DEFAULT_COMPACTION_THRESHOLDS.keepRecentMessages;
+      const thresholds = this.options.thresholds ?? DEFAULT_COMPACTION_THRESHOLDS;
+      const keepRecent = thresholds.keepRecentMessages;
+      const triggerTokens = thresholds.triggerTokens;
       const uncompacted = snapshot.thread.summaryThroughSeq === null
         ? snapshot.messages
         : snapshot.messages.filter(m => m.commitSeq > snapshot.thread.summaryThroughSeq!);
-      if (uncompacted.length <= keepRecent) return;
+      if (uncompacted.length === 0) return;
 
-      const toCompact = uncompacted.slice(0, uncompacted.length - keepRecent);
-      const summaryThroughSeq = toCompact[toCompact.length - 1]!.commitSeq;
-      const compactBatch = uncompacted.filter(m => m.commitSeq <= summaryThroughSeq);
-      if (compactBatch.length === 0) return;
+      const totalUncompactedTokens = uncompacted.reduce((sum, m) => sum + m.tokenEstimate, 0);
+      const exceedsCount = uncompacted.length > keepRecent;
+      const exceedsTokens = totalUncompactedTokens >= triggerTokens;
+      if (!exceedsCount && !exceedsTokens) return;
+
+      let compactCount = exceedsCount ? uncompacted.length - keepRecent : 0;
+      let remainingTokens = uncompacted
+        .slice(compactCount)
+        .reduce((sum, m) => sum + m.tokenEstimate, 0);
+      while (compactCount < uncompacted.length && remainingTokens >= triggerTokens) {
+        remainingTokens -= uncompacted[compactCount]!.tokenEstimate;
+        compactCount += 1;
+      }
+      if (compactCount === 0) return;
+
+      const compactBatch = uncompacted.slice(0, compactCount);
+      const summaryThroughSeq = compactBatch[compactBatch.length - 1]!.commitSeq;
 
       const summaryText = this.options.summarizeMessages
         ? await this.options.summarizeMessages({
@@ -213,6 +264,7 @@ export class MemoryOutboxWorker {
             messages: compactBatch,
           })
         : deterministicThreadSummary(snapshot.thread.summaryText, compactBatch);
+      if (!summaryText.trim()) return;
 
       await store.updateCompactionSummary({
         threadId,

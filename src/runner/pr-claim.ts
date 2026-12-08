@@ -2,6 +2,7 @@ import { maxConcurrentReadsPerPr } from '../config/env.ts';
 import { patchpawPaths } from '../config/paths.ts';
 import type { ControlPlaneDb } from '../control-plane/db.ts';
 import { FileLockBusyError } from '../platform/lock.ts';
+import { awaitInFlightCloseRefusal, consumeRecentActiveCloseRefusal } from './close-refusal.ts';
 import { closeCommunicationStore, openCommunicationStore } from './communication-store.ts';
 import type { AutomationTriggerRecord } from './communication-types.ts';
 import type { HumanReply } from './human-reply.ts';
@@ -110,7 +111,17 @@ export async function claimPrExecution(input: {
       botLogin: input.botLogin,
       appSlug: input.appSlug,
     });
-    if (!work.hasWork || !work.headMode) return { kind: 'nothing_to_run' };
+    if (!work.hasWork || !work.headMode) {
+      const lock = await inspectPrLock(path);
+      if (lock.sharedOwners.length > 0 || lock.exclusiveOwners.length > 0) {
+        await awaitInFlightCloseRefusal(path);
+        const currentState = await readState(path);
+        if (consumeRecentActiveCloseRefusal(path, currentState)) {
+          return { kind: 'close_refused_active_worker' };
+        }
+      }
+      return { kind: 'nothing_to_run' };
+    }
 
     if (work.headMode === 'stop') {
       const lock = await inspectPrLock(path);
@@ -125,6 +136,18 @@ export async function claimPrExecution(input: {
         const closeComment = work.items[0]?.comment;
         if (closeComment) await input.refuseClose(closeComment);
         return { kind: 'close_refused_active_worker' };
+      }
+    }
+
+    if (work.headMode === 'exclusive' && work.items.every(item => item.kind === 'entry_lifecycle')) {
+      const lock = await inspectPrLock(path);
+      if (lock.sharedOwners.length > 0 || lock.exclusiveOwners.length > 0) {
+        const currentState = await readState(path);
+        if (currentState?.pending_close_refusal) {
+          await awaitInFlightCloseRefusal(path, currentState.pending_close_refusal.comment_id);
+          consumeRecentActiveCloseRefusal(path, currentState);
+          return { kind: 'close_refused_active_worker' };
+        }
       }
     }
 

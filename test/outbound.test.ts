@@ -131,3 +131,48 @@ test('a new human entry requeues exactly the oldest blocked outbound item', asyn
   const delivered = await drainDueDeliveries(root, async () => fakeClient(), 1);
   assert.equal(delivered, 1);
 });
+
+test('concurrent deliverImmediately on the same PR waits for active in-flight sending instead of returning queued', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'patchpaw-outbound-concurrent-'));
+  const publishedOrder: string[] = [];
+  let resolveEntered!: () => void;
+  const firstEntered = new Promise<void>(resolve => { resolveEntered = resolve; });
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+
+  const client: any = {
+    rest: {
+      issues: {
+        listComments: async () => ({ data: [] }),
+        createComment: async ({ body }: { body: string }) => {
+          const isFirst = body.includes('first-in-flight');
+          if (isFirst) {
+            resolveEntered();
+            await firstGate;
+          }
+          publishedOrder.push(isFirst ? 'first' : 'second');
+          return {
+            data: {
+              id: publishedOrder.length,
+              html_url: `https://github.test/comment/${publishedOrder.length}`,
+              body,
+              user: { login: 'patchpawwww[bot]', type: 'Bot' },
+            },
+          };
+        },
+      },
+    },
+  };
+
+  const first = await enqueueCommentDelivery(input(root, 'concurrent-1', 'first-in-flight'));
+  const second = await enqueueCommentDelivery(input(root, 'concurrent-2', 'second-waiting'));
+  const p1 = deliverImmediately(root, first, { client, botLogin: 'patchpawwww[bot]' }, [0]);
+  await firstEntered;
+  const p2 = deliverImmediately(root, second, { client, botLogin: 'patchpawwww[bot]' }, [0]);
+  await new Promise(r => setTimeout(r, 30));
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.item.status, 'delivered');
+  assert.equal(r2.item.status, 'delivered');
+  assert.deepEqual(publishedOrder, ['first', 'second']);
+});

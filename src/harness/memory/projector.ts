@@ -3,6 +3,7 @@ import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 
 export const DEFAULT_MAX_TOOL_RESULT_BYTES = 4096;
 export const DEFAULT_PROJECTOR_EXCERPT_CHARS = 512;
+export const DEFAULT_PRESERVE_RECENT_STEPS = 2;
 
 export interface ProjectedToolOutput {
   __projected_tool_result: true;
@@ -20,6 +21,14 @@ export interface ProjectMessagesOptions {
   excerptChars?: number;
   /** Number of trailing messages whose tool outputs remain uncollapsed. Default: 2. */
   preserveTrailingMessages?: number;
+  runId?: string;
+}
+
+export interface ProjectRollingStepsOptions {
+  maxBytes?: number;
+  excerptChars?: number;
+  /** Number of most recent tool-bearing step segments whose outputs remain uncollapsed. Default: 2. */
+  preserveRecentSteps?: number;
   runId?: string;
 }
 
@@ -48,6 +57,43 @@ export function isProjectedToolString(value: string): boolean {
 export function serializeToolPayload(value: unknown): string {
   if (typeof value === 'string') return value;
   return JSON.stringify(value) ?? String(value);
+}
+
+function stripMastraModelOutput<T>(providerMetadata: T): T {
+  if (!providerMetadata || typeof providerMetadata !== 'object' || Array.isArray(providerMetadata)) {
+    return providerMetadata;
+  }
+  const meta = providerMetadata as Record<string, unknown>;
+  if (!meta.mastra || typeof meta.mastra !== 'object' || Array.isArray(meta.mastra)) {
+    return providerMetadata;
+  }
+  const mastraMeta = meta.mastra as Record<string, unknown>;
+  if (!('modelOutput' in mastraMeta)) {
+    return providerMetadata;
+  }
+  const { modelOutput: _stripped, ...restMastra } = mastraMeta;
+  return {
+    ...meta,
+    mastra: restMastra,
+  } as T;
+}
+
+function isCompletedToolInvocationPart(part: unknown): part is {
+  type: 'tool-invocation';
+  toolInvocation: { state: 'result'; result: unknown; toolName?: unknown; toolCallId?: unknown; [key: string]: unknown };
+  providerMetadata?: unknown;
+  [key: string]: unknown;
+} {
+  return Boolean(
+    part
+    && typeof part === 'object'
+    && (part as Record<string, unknown>).type === 'tool-invocation'
+    && 'toolInvocation' in part
+    && (part as Record<string, unknown>).toolInvocation
+    && typeof (part as Record<string, unknown>).toolInvocation === 'object'
+    && ((part as Record<string, unknown>).toolInvocation as Record<string, unknown>).state === 'result'
+    && 'result' in ((part as Record<string, unknown>).toolInvocation as Record<string, unknown>),
+  );
 }
 
 export class ToolResultProjector {
@@ -113,45 +159,89 @@ export class ToolResultProjector {
     options: { maxBytes?: number; excerptChars?: number; runId?: string } = {},
   ): { message: MastraDBMessage; collapsedCount: number } {
     const parts = message.content?.parts;
-    if (!Array.isArray(parts)) return { message, collapsedCount: 0 };
+    const toolInvocations = message.content?.toolInvocations;
+    if (!Array.isArray(parts) && !Array.isArray(toolInvocations)) {
+      return { message, collapsedCount: 0 };
+    }
 
     let collapsedCount = 0;
     let changed = false;
-    const nextParts = parts.map(part => {
-      if (
-        part
-        && typeof part === 'object'
-        && part.type === 'tool-invocation'
-        && 'toolInvocation' in part
-        && part.toolInvocation
-        && typeof part.toolInvocation === 'object'
-        && part.toolInvocation.state === 'result'
-        && 'result' in part.toolInvocation
-      ) {
-        const inv = part.toolInvocation;
-        const collapsed = this.collapseOutput(
-          inv.result,
-          {
-            toolName: String(inv.toolName ?? 'unknown'),
-            toolCallId: String(inv.toolCallId ?? ''),
-            runId: options.runId,
-          },
-          options,
-        );
-        if (collapsed.collapsed) {
-          changed = true;
-          collapsedCount += 1;
-          return {
-            ...part,
-            toolInvocation: {
-              ...inv,
-              result: typeof inv.result === 'string' ? JSON.stringify(collapsed.value) : collapsed.value,
-            },
-          };
-        }
-      }
-      return part;
-    });
+    const collapsedToolCallIds = new Set<string>();
+
+    const nextParts = Array.isArray(parts)
+      ? parts.map(part => {
+          if (
+            part
+            && typeof part === 'object'
+            && part.type === 'tool-invocation'
+            && 'toolInvocation' in part
+            && part.toolInvocation
+            && typeof part.toolInvocation === 'object'
+            && part.toolInvocation.state === 'result'
+            && 'result' in part.toolInvocation
+          ) {
+            const inv = part.toolInvocation;
+            const toolCallId = String(inv.toolCallId ?? '');
+            const collapsed = this.collapseOutput(
+              inv.result,
+              {
+                toolName: String(inv.toolName ?? 'unknown'),
+                toolCallId,
+                runId: options.runId,
+              },
+              options,
+            );
+            if (collapsed.collapsed) {
+              changed = true;
+              collapsedCount += 1;
+              if (toolCallId) collapsedToolCallIds.add(toolCallId);
+              const nextProviderMetadata = stripMastraModelOutput(part.providerMetadata);
+              return {
+                ...part,
+                ...(nextProviderMetadata !== undefined ? { providerMetadata: nextProviderMetadata } : {}),
+                toolInvocation: {
+                  ...inv,
+                  result: typeof inv.result === 'string' ? JSON.stringify(collapsed.value) : collapsed.value,
+                },
+              };
+            }
+          }
+          return part;
+        })
+      : parts;
+
+    const nextToolInvocations = Array.isArray(toolInvocations)
+      ? toolInvocations.map(inv => {
+          if (
+            inv
+            && typeof inv === 'object'
+            && inv.state === 'result'
+            && 'result' in inv
+          ) {
+            const toolCallId = String(inv.toolCallId ?? '');
+            const collapsed = this.collapseOutput(
+              inv.result,
+              {
+                toolName: String(inv.toolName ?? 'unknown'),
+                toolCallId,
+                runId: options.runId,
+              },
+              options,
+            );
+            if (collapsed.collapsed) {
+              changed = true;
+              if (!toolCallId || !collapsedToolCallIds.has(toolCallId)) {
+                collapsedCount += 1;
+              }
+              return {
+                ...inv,
+                result: typeof inv.result === 'string' ? JSON.stringify(collapsed.value) : collapsed.value,
+              };
+            }
+          }
+          return inv;
+        })
+      : toolInvocations;
 
     if (!changed) return { message, collapsedCount: 0 };
     return {
@@ -159,7 +249,8 @@ export class ToolResultProjector {
         ...message,
         content: {
           ...message.content,
-          parts: nextParts,
+          ...(Array.isArray(nextParts) ? { parts: nextParts } : {}),
+          ...(Array.isArray(nextToolInvocations) ? { toolInvocations: nextToolInvocations } : {}),
         },
       },
       collapsedCount,
@@ -230,5 +321,193 @@ export class ToolResultProjector {
       return result.message;
     });
     return { messages: projected, collapsedCount };
+  }
+
+  /**
+   * Collapse tool outputs older than the most recent `preserveRecentSteps` tool-bearing
+   * step segments across `messages` (including intra-message `step-start` boundaries).
+   * Unmodified messages retain strict object-reference identity for Mastra MessageList & prefix cache stability.
+   */
+  projectRollingStepMessages<T extends Record<string, unknown>>(
+    messages: readonly T[],
+    options: ProjectRollingStepsOptions = {},
+  ): ProjectedMessagesResult<T> {
+    const preserveSteps = Math.max(0, options.preserveRecentSteps ?? DEFAULT_PRESERVE_RECENT_STEPS);
+    const collapseOpts = {
+      maxBytes: options.maxBytes ?? this.maxBytes,
+      excerptChars: options.excerptChars ?? this.excerptChars,
+      runId: options.runId,
+    };
+
+    type MsgSegmentMeta =
+      | { kind: 'mastra_parts'; partSegments: Array<number | null>; toolInvSegment: number | null }
+      | { kind: 'mastra_invocations'; toolInvSegment: number }
+      | { kind: 'tool_role'; segment: number }
+      | { kind: 'none' };
+
+    let totalSegments = 0;
+    const msgMetas: MsgSegmentMeta[] = messages.map(msg => {
+      const content = msg.content;
+      if (content && typeof content === 'object' && !Array.isArray(content) && (content as { format?: unknown }).format === 2) {
+        const dbContent = content as { parts?: unknown[]; toolInvocations?: unknown[] };
+        if (Array.isArray(dbContent.parts)) {
+          const partSegments: Array<number | null> = new Array(dbContent.parts.length).fill(null);
+          let currentSliceHasTool = false;
+          let currentSegmentIdx = -1;
+          let lastToolSegment: number | null = null;
+
+          for (let i = 0; i < dbContent.parts.length; i++) {
+            const part = dbContent.parts[i];
+            if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'step-start') {
+              currentSliceHasTool = false;
+              continue;
+            }
+            if (isCompletedToolInvocationPart(part)) {
+              if (!currentSliceHasTool) {
+                currentSegmentIdx = totalSegments++;
+                currentSliceHasTool = true;
+              }
+              partSegments[i] = currentSegmentIdx;
+              lastToolSegment = currentSegmentIdx;
+            }
+          }
+
+          if (lastToolSegment !== null) {
+            return { kind: 'mastra_parts', partSegments, toolInvSegment: lastToolSegment };
+          }
+        }
+        if (
+          Array.isArray(dbContent.toolInvocations)
+          && dbContent.toolInvocations.some(inv => inv && typeof inv === 'object' && (inv as Record<string, unknown>).state === 'result' && 'result' in (inv as Record<string, unknown>))
+        ) {
+          return { kind: 'mastra_invocations', toolInvSegment: totalSegments++ };
+        }
+        return { kind: 'none' };
+      }
+
+      if (
+        msg.role === 'tool'
+        && Array.isArray(content)
+        && content.some(part => part && typeof part === 'object' && (part as Record<string, unknown>).type === 'tool-result')
+      ) {
+        return { kind: 'tool_role', segment: totalSegments++ };
+      }
+
+      return { kind: 'none' };
+    });
+
+    const cutoffSegment = Math.max(0, totalSegments - preserveSteps);
+    if (cutoffSegment === 0) {
+      return { messages: [...messages], collapsedCount: 0 };
+    }
+
+    let totalCollapsedCount = 0;
+    const projectedMessages = messages.map((msg, msgIdx) => {
+      const meta = msgMetas[msgIdx]!;
+      if (meta.kind === 'none') return msg;
+
+      if (meta.kind === 'tool_role') {
+        if (meta.segment >= cutoffSegment) return msg;
+        const res = this.projectGenericMessage(msg, collapseOpts);
+        totalCollapsedCount += res.collapsedCount;
+        return res.message;
+      }
+
+      const dbMsg = msg as unknown as MastraDBMessage;
+      if (meta.kind === 'mastra_invocations') {
+        if (meta.toolInvSegment >= cutoffSegment) return msg;
+        const res = this.projectMastraDBMessage(dbMsg, collapseOpts);
+        totalCollapsedCount += res.collapsedCount;
+        return res.message as unknown as T;
+      }
+
+      // mastra_parts
+      const parts = dbMsg.content.parts;
+      const toolInvocations = dbMsg.content.toolInvocations;
+      let changed = false;
+      let msgCollapsedCount = 0;
+      const collapsedToolCallIds = new Set<string>();
+      const preservedToolCallIds = new Set<string>();
+
+      const nextParts = parts.map((part, partIdx) => {
+        const seg = meta.partSegments[partIdx];
+        if (seg === null || seg === undefined || !isCompletedToolInvocationPart(part)) {
+          return part;
+        }
+        const toolCallId = String(part.toolInvocation.toolCallId ?? '');
+        if (seg >= cutoffSegment) {
+          if (toolCallId) preservedToolCallIds.add(toolCallId);
+          return part;
+        }
+        const inv = part.toolInvocation;
+        const collapsed = this.collapseOutput(
+          inv.result,
+          {
+            toolName: String(inv.toolName ?? 'unknown'),
+            toolCallId,
+            runId: collapseOpts.runId,
+          },
+          collapseOpts,
+        );
+        if (!collapsed.collapsed) return part;
+
+        changed = true;
+        msgCollapsedCount += 1;
+        if (toolCallId) collapsedToolCallIds.add(toolCallId);
+        const nextProviderMetadata = stripMastraModelOutput(part.providerMetadata);
+        return {
+          ...part,
+          ...(nextProviderMetadata !== undefined ? { providerMetadata: nextProviderMetadata as typeof part.providerMetadata } : {}),
+          toolInvocation: {
+            ...inv,
+            result: typeof inv.result === 'string' ? JSON.stringify(collapsed.value) : collapsed.value,
+          },
+        };
+      });
+
+      const nextToolInvocations = Array.isArray(toolInvocations)
+        ? toolInvocations.map(inv => {
+            if (!inv || typeof inv !== 'object' || inv.state !== 'result' || !('result' in inv)) {
+              return inv;
+            }
+            const toolCallId = String(inv.toolCallId ?? '');
+            if (preservedToolCallIds.has(toolCallId)) return inv;
+            if (!collapsedToolCallIds.has(toolCallId) && meta.toolInvSegment !== null && meta.toolInvSegment >= cutoffSegment) {
+              return inv;
+            }
+            const collapsed = this.collapseOutput(
+              inv.result,
+              {
+                toolName: String(inv.toolName ?? 'unknown'),
+                toolCallId,
+                runId: collapseOpts.runId,
+              },
+              collapseOpts,
+            );
+            if (!collapsed.collapsed) return inv;
+            changed = true;
+            if (!toolCallId || !collapsedToolCallIds.has(toolCallId)) {
+              msgCollapsedCount += 1;
+            }
+            return {
+              ...inv,
+              result: typeof inv.result === 'string' ? JSON.stringify(collapsed.value) : collapsed.value,
+            };
+          })
+        : toolInvocations;
+
+      if (!changed) return msg;
+      totalCollapsedCount += msgCollapsedCount;
+      return {
+        ...dbMsg,
+        content: {
+          ...dbMsg.content,
+          parts: nextParts,
+          ...(Array.isArray(nextToolInvocations) ? { toolInvocations: nextToolInvocations } : {}),
+        },
+      } as unknown as T;
+    });
+
+    return { messages: projectedMessages, collapsedCount: totalCollapsedCount };
   }
 }
