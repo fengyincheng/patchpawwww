@@ -399,7 +399,9 @@ const providerCreateSchema = z.object({
   request_options: requestOptionsSchema.optional(),
   embedding_enabled: z.boolean().optional(),
   embedding_model: z.string().trim().max(512).nullable().optional(),
-  embedding_dimension: z.number().int().positive().max(65536).nullable().optional(),
+  embedding_dimension: z.number().int().refine(value => value === 1536, {
+    message: 'Embedding dimension must be 1536 to match the pgvector column.',
+  }).nullable().optional(),
   embedding_base_url: z.string().trim().max(2048).nullable().optional(),
   enabled: z.boolean().optional(),
 }).strict();

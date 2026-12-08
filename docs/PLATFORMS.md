@@ -8,7 +8,7 @@
 
 Linux/macOS 默认使用运行账号的 `~/.patchpaw`，可通过 `PATCHPAW_HOME` 指定其他位置。它保存数据库、仓库缓存、工作区、执行记录、快照、日志、备份、锁和服务端凭据，不是临时缓存。
 
-Docker 默认使用 `/var/lib/patchpaw` 并挂载单个 Docker named volume。Windows/macOS Docker Desktop 应使用 named volume；不建议把 SQLite/WAL、锁和 Unix socket 放在宿主共享目录、SMB、NFS、OneDrive 等文件系统上。一个 runtime home 只支持一个活动服务实例。
+Docker 默认使用 `/var/lib/patchpaw` 并挂载单个 Docker named volume。Windows/macOS Docker Desktop 应使用 named volume；不建议把文件锁和 Unix socket 放在宿主共享目录、SMB、NFS、OneDrive 等文件系统上。一个 runtime home 只支持一个活动服务实例。
 
 服务应使用专用非特权账号，并保护运行目录、`.env` 和 PEM 私钥。Provider credential slot 目录和文件使用 `0700/0600` 权限。切换账号或进程管理器时保持同一个运行目录；删除目录会丢失数据。
 

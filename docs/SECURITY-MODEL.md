@@ -2,7 +2,7 @@
 
 ## 信任边界
 
-PatchPaw 信任操作员提供的环境配置、GitHub App/GitLab connection 授权范围、Provider 端点和目标仓库列表。GitHub/GitLab webhook payload、PR/MR 内容、评论和模型输出应视为外部输入。服务通过签名校验、项目白名单、成员级别检查、同源写入保护、HttpOnly session、不可变执行快照和显式命令权限降低风险，但这些措施不等同于 OS 级沙箱。
+PatchPaw 信任操作员提供的环境配置、GitHub App/GitLab connection 授权范围、Provider 端点和目标仓库列表。GitHub/GitLab webhook payload、PR/MR 内容、评论和模型输出应视为外部输入。服务通过签名校验、项目白名单、分层权限白名单（`blocked` / `lv0` / `lv1` / `lv2` 及全局/仓库策略）、同源写入保护、HttpOnly session、不可变执行快照和显式命令权限降低风险，但这些措施不等同于 OS 级沙箱。
 
 模型生成的命令可能读取、修改或删除工作区文件。读写修复可能创建提交、推送分支和发表评论。请在专用账号、容器或虚拟机中运行不信任的仓库，并把 GitHub App 权限、GitLab token scope 和项目白名单限制到最小范围。GitLab fork MR 当前保留只读边界。
 

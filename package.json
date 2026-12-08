@@ -26,8 +26,6 @@
     "agent:runs": "node --import tsx scripts/agent-runs.ts",
     "start": "node --import tsx src/index.ts",
     "check": "tsc --noEmit",
-    "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
     "build": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "watch:web": "vite build --config web/vite.config.ts --watch",

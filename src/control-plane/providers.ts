@@ -5,6 +5,7 @@ import { contentDigest, createId, putMarker } from './common.ts';
 import { SecretStore, validateCredentialRef } from './secrets.ts';
 import type { ExpectedRevision, Provider, ProviderInput, ProviderModel, ProviderModelInput, ProviderType } from './types.ts';
 import { PROVIDER_TYPES } from './types.ts';
+import { PGVECTOR_DIMENSIONS } from '../harness/memory/postgres-store.ts';
 
 const SAFE_REQUEST_OPTIONS = new Set([
   'temperature', 'top_p', 'max_tokens', 'max_output_tokens', 'max_completion_tokens', 'presence_penalty', 'frequency_penalty', 'seed',
@@ -44,8 +45,12 @@ function normalizeEmbeddingConfig(input: Pick<ProviderInput, 'embeddingEnabled' 
   }
   let embeddingDimension: number | null = null;
   if (input.embeddingDimension !== undefined && input.embeddingDimension !== null) {
-    if (!Number.isSafeInteger(input.embeddingDimension) || input.embeddingDimension < 1) {
-      throw new ControlPlaneError('invalid_configuration', 'Embedding dimension must be a positive integer.', 'embedding_dimension');
+    if (!Number.isSafeInteger(input.embeddingDimension) || input.embeddingDimension !== PGVECTOR_DIMENSIONS) {
+      throw new ControlPlaneError(
+        'invalid_configuration',
+        `Embedding dimension must be ${PGVECTOR_DIMENSIONS} to match the pgvector column.`,
+        'embedding_dimension',
+      );
     }
     embeddingDimension = input.embeddingDimension;
   }

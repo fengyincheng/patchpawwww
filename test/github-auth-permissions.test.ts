@@ -833,14 +833,20 @@ test('Admin API supports per-repo access policy, actor permissions, REPO memorie
   assert.equal(prov.embedding_dimension, 1536);
   assert.equal(prov.embedding_base_url, 'https://api.openai.com/v1');
 
+  const invalidDimPatch = await req('PATCH', `/providers/${prov.id}`, {
+    expected_revision: prov.revision,
+    embedding_dimension: 1024,
+  });
+  assert.equal(invalidDimPatch.statusCode, 422);
+
   const patchedProvider = await req('PATCH', `/providers/${prov.id}`, {
     expected_revision: prov.revision,
     embedding_enabled: false,
-    embedding_dimension: 1024,
+    embedding_dimension: 1536,
   });
   assert.equal(patchedProvider.statusCode, 200);
   assert.equal(patchedProvider.json().data.embedding_enabled, false);
-  assert.equal(patchedProvider.json().data.embedding_dimension, 1024);
+  assert.equal(patchedProvider.json().data.embedding_dimension, 1536);
 });
 
 test('automation-evaluator restricts write automation to whitelisted lv1/lv2 and blocks blocked actors', async t => {

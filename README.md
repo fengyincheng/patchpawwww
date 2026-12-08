@@ -348,14 +348,11 @@ patchpawwww/
 
 ## 数据目录结构
 
-默认 `~/.patchpaw/`，可用 `PATCHPAW_HOME` 指定。部分目录按需创建，下面是逻辑布局，实际会有 SQLite WAL、锁和恢复辅助文件：
+默认 `~/.patchpaw/`，可用 `PATCHPAW_HOME` 指定。控制面配置、持久化收发件、PR/REPO 记忆均存储在 PostgreSQL（需配置 `DATABASE_URL` 并启用 `pgvector`；若从旧版 SQLite 升级，可执行 `npm run migrate-runtime -- --sqlite-to-pg`）。本地目录主要保存状态、Git 仓库缓存、工作区和运行产物（部分目录按需创建）：
 
 ```text
 ~/.patchpaw/
 ├── data/
-│   ├── control-plane.db    # 仓库、Prompt、Skill、Provider、Model、Command
-│   ├── communication.db    # 持久化收发件、投递和恢复状态
-│   ├── memory/<hash>.db    # 按 PR 区分的会话记忆
 │   ├── state/owner__repo/  # PR 状态、暂停/关闭记录和相关方案
 │   └── outbox/             # 文件型发件辅助数据
 ├── secrets/providers/      # 服务端模型凭据
@@ -367,10 +364,12 @@ patchpawwww/
 ├── snapshots/              # GitHub/GitLab 事件快照
 ├── logs/                   # 服务运行日志
 ├── locks/                  # 运行/仓库等协调锁
-├── backups/                # 备份
+├── backups/                # 备份（PG 逻辑备份等）
 ├── cache/                  # 缓存目录
 └── tmp/                    # 临时数据
 ```
+
+> 权限说明：GitHub 评论交互与读写自动化已由旧版“协作者级别检查”升级为分层权限白名单（`blocked` / `lv0` / `lv1` / `lv2`，支持全局与仓库级覆盖，默认关闭陌生人 `lv0`）。部署或升级后，请在管理后台的权限页面将常用维护者加入白名单（如 `lv2`）。
 
 共享对象库避免“每个 PR 完整克隆一遍”的重复占用；正常结束会按生命周期处理工作区，暂停现场可保留，`/close` 可回收本 PR 的主要会话数据。**当前没有全局磁盘配额或完整自动保留期策略，不能保证数据永不增长**：共享 Git 对象、通信记录、日志、备份及未关闭会话仍需监控和维护。共享仓库的 fetch 会禁用自动 Git GC。不要在任务运行时手动删除数据库或 worktree；维护前先停服务并备份。
 

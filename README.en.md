@@ -333,14 +333,11 @@ Runs record the SHAs they use. New worktrees start from the PR head; refreshing 
 
 ## Runtime data layout
 
-The default is `~/.patchpaw/`, overridable with `PATCHPAW_HOME`. Directories are created as needed; SQLite WAL files and recovery/lock sidecars may also exist.
+The default is `~/.patchpaw/`, overridable with `PATCHPAW_HOME`. Control-plane state, durable inbox/outbox, and PR/REPO memory are stored in PostgreSQL (`DATABASE_URL` with `pgvector` required; when upgrading from legacy SQLite, run `npm run migrate-runtime -- --sqlite-to-pg`). Local directories store runtime state, Git caches, worktrees, and artifacts (created as needed):
 
 ```text
 ~/.patchpaw/
 ├── data/
-│   ├── control-plane.db    # Repositories, prompts, skills, providers, models, commands
-│   ├── communication.db    # Durable inbox/outbox, delivery and recovery state
-│   ├── memory/<hash>.db    # PR-specific conversation memory
 │   ├── state/owner__repo/  # PR state, pause/close records and proposals
 │   └── outbox/             # File-based outbound support data
 ├── secrets/providers/      # Server-side model credentials
@@ -352,10 +349,12 @@ The default is `~/.patchpaw/`, overridable with `PATCHPAW_HOME`. Directories are
 ├── snapshots/              # GitHub/GitLab event snapshots
 ├── logs/                   # Service logs
 ├── locks/                  # Runtime/repository coordination
-├── backups/                # Backups
+├── backups/                # Backups (PG dumps, etc.)
 ├── cache/                  # Cache directory
 └── tmp/                    # Temporary data
 ```
+
+> Permissions note: GitHub comment interactions and write automations use tiered actor permissions (`blocked` / `lv0` / `lv1` / `lv2`, with global and per-repo overrides; `allow_stranger_lv0` defaults to `false`). After deploying or upgrading, add maintainers to the whitelist (e.g. `lv2`) in the Admin UI Permissions page.
 
 Shared objects avoid repeated full clones. Lifecycle handling disposes of terminal workspaces where applicable, paused work may retain them, and close reclaims the main PR-local session artifacts. **There is no global disk quota or comprehensive automatic retention policy.** Git objects, communication records, logs, backups and unclosed sessions still require monitoring and maintenance. Automatic Git GC is disabled during shared-store fetches. Do not manually delete active databases/worktrees; stop the service and back up before maintenance.
 

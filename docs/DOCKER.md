@@ -41,9 +41,9 @@ GitLab-only 初装可省略 `owner/repository`，稍后在管理控制台配置 
 
 ## 数据、秘密与安全边界
 
-Compose 将整个 `/var/lib/patchpaw` 挂载到 Docker named volume `patchpaw-data`。它包含 SQLite 数据库、Memory、repo cache、worktree、run、snapshot、outbox、logs、locks、runtime secrets 和 backups。空 volume 会从镜像中带有 UID/GID `10001:10001` 所有权的目录初始化，服务以 `patchpaw` 非 root 用户（UID/GID `10001:10001`）运行。常规的 `docker compose down` 不会删除数据；`docker compose down -v` 会删除 volume 和其中所有 runtime 数据。
+Compose 将整个 `/var/lib/patchpaw` 挂载到 Docker named volume `patchpaw-data`（控制面、收发件与向量记忆存储在由 `DATABASE_URL` 指定的 PostgreSQL `pgvector` 服务中）。该 volume 包含本地状态文件、repo cache、worktree、run、snapshot、outbox、logs、locks、runtime secrets 和 backups。空 volume 会从镜像中带有 UID/GID `10001:10001` 所有权的目录初始化，服务以 `patchpaw` 非 root 用户（UID/GID `10001:10001`）运行。常规的 `docker compose down` 不会删除数据；`docker compose down -v` 会删除 volume 和其中所有 runtime 数据。
 
-Windows/macOS Docker Desktop 默认使用 named volume。不要把 runtime home 放在 Windows/macOS bind mount、OneDrive、SMB、NFS 或其他网络共享文件系统上：SQLite/WAL、文件锁、Unix socket 和 atomic rename 需要可靠的本地 Linux 文件系统语义。Linux bind mount 仅作为高级用法，宿主目录必须允许 UID `10001` 写入。
+Windows/macOS Docker Desktop 默认使用 named volume。不要把 runtime home 放在 Windows/macOS bind mount、OneDrive、SMB、NFS 或其他网络共享文件系统上：文件锁、Unix socket 和 atomic rename 需要可靠的本地 Linux 文件系统语义。Linux bind mount 仅作为高级用法，宿主目录必须允许 UID `10001` 写入。
 
 GitHub App PEM 从 checkout 下的 `secrets/` 以只读方式挂载到 `/run/secrets/patchpaw/`，不会复制进镜像。Admin token、Webhook secrets 和其他环境变量通过 `.env` 注入；Provider/GitLab control-plane slot secrets 仍存于持久 runtime volume。备份脚本不包含 Provider secret slots；备份文件不能替代完整的 volume 与外部 `.env`/PEM 备份。更多备份边界见[运维说明](OPERATIONS.md)。
 
@@ -73,7 +73,7 @@ docker compose ps
 docker compose logs --tail=200 patchpaw
 ```
 
-已有 `data/control-plane.db` 时，entrypoint 在启动 PatchPaw 前执行 `migrate:builtin-assets --apply`；失败会阻止服务启动并保留清晰的 migration 错误。全新 runtime 没有该数据库时会跳过 migration。启动过程永远不会执行 `sync:operation --apply`；Prompt 同步仍是显式运维操作。等待 healthcheck 为 `healthy` 后，再检查 Web UI、SCM webhook 和 observer/outbox。若 migration 失败，先保留日志和 volume，按备份恢复流程排查，不要删除 volume 重试。
+配置 `DATABASE_URL` 且 PostgreSQL schema 存在时，entrypoint 在启动 PatchPaw 前执行 `migrate:builtin-assets --apply`；失败会阻止服务启动并保留清晰的 migration 错误。启动过程永远不会执行 `sync:operation --apply`；Prompt 同步仍是显式运维操作。等待 healthcheck 为 `healthy` 后，再检查 Web UI、SCM webhook 和 observer/outbox。若 migration 失败，先保留日志和 volume，按备份恢复流程排查，不要删除 volume 重试。
 
 ## 扩展 Agent 工具链
 

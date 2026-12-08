@@ -105,6 +105,10 @@ test('control-plane schema, paths, revisions, copy independence, and atomic comm
       'invalid_configuration',
     );
     await expectCode(
+      updateProvider(db, provider.id, { embeddingDimension: 1024 }, { expectedRevision: provider.revision }),
+      'invalid_configuration',
+    );
+    await expectCode(
       updateProvider(db, provider.id, { embeddingBaseUrl: 'https://user:secret@embed.test/v1' }, { expectedRevision: provider.revision }),
       'invalid_configuration',
     );

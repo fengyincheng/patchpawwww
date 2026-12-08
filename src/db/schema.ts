@@ -1,3 +1,7 @@
+/**
+ * Drizzle ORM table definitions used for typed PostgreSQL queries (`src/control-plane/pg-data.ts`).
+ * Runtime DDL and schema convergence are managed solely by `src/db/bootstrap.ts`.
+ */
 import { sql } from 'drizzle-orm';
 import {
   bigint,

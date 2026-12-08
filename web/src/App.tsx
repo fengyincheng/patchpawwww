@@ -2062,7 +2062,7 @@ function parseEmbeddingPayload(
   let embedding_dimension: number | null = null;
   if (trimmedDim !== '') {
     const parsed = Number(trimmedDim);
-    if (!Number.isInteger(parsed) || parsed <= 0) {
+    if (!Number.isInteger(parsed) || parsed !== 1536) {
       throw new Error(invalidMsg);
     }
     embedding_dimension = parsed;
