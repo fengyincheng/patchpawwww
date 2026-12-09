@@ -117,11 +117,150 @@ export interface ScmDeliveryReceipt {
   remoteAdopted?: boolean;
 }
 
+export type ScmIssueState = 'open' | 'closed';
+export type ScmIssueStateReason = 'completed' | 'not_planned' | 'duplicate' | 'reopened';
+export type ScmIssueLinkMode = 'closes' | 'related';
+
+export interface PatchPawIssueMarker {
+  prNumber: number;
+  repo: string;
+  linkMode: ScmIssueLinkMode;
+  fingerprint: string;
+}
+
+export interface ScmIssueLabel {
+  name: string;
+  color?: string;
+  description?: string | null;
+}
+
+export interface ScmIssueComment {
+  id: number;
+  author: string;
+  authorId: string;
+  body: string;
+  url: string;
+  createdAt?: string;
+}
+
+export interface ScmIssue {
+  number: number;
+  title: string;
+  body: string;
+  state: ScmIssueState;
+  stateReason?: ScmIssueStateReason | null;
+  labels: string[];
+  url: string;
+  author: { id: string | null; login: string };
+  createdAt?: string;
+  updatedAt?: string;
+  closedAt?: string | null;
+  commentsCount?: number;
+}
+
+export interface ScmIssueDetail extends ScmIssue {
+  comments: ScmIssueComment[];
+}
+
+export interface ScmLinkedIssue extends ScmIssue {
+  marker: PatchPawIssueMarker;
+}
+
+export interface ScmListIssuesOptions {
+  state?: 'open' | 'closed' | 'all';
+  labels?: string[];
+  limit?: number;
+}
+
+export interface ScmCreateIssueInput {
+  title: string;
+  body: string;
+  labels?: string[];
+}
+
+export interface ScmUpdateIssueInput {
+  title?: string;
+  body?: string;
+  labels?: string[];
+  addLabels?: string[];
+  state?: ScmIssueState;
+  stateReason?: ScmIssueStateReason;
+}
+
+export interface ScmCloseIssueInput {
+  comment?: string;
+  reason?: 'completed' | 'not_planned' | 'duplicate';
+}
+
+export interface ScmLinkIssuesResult {
+  updated: boolean;
+  linkedIssueNumbers: number[];
+}
+
+export interface ScmListLinkedIssuesOptions {
+  linkMode?: ScmIssueLinkMode;
+  state?: 'open' | 'closed' | 'all';
+}
+
+export interface ScmCloseUnmergedIssuesOptions {
+  comment?: string;
+  reason?: 'not_planned' | 'completed';
+}
+
+export type ScmIssueErrorCode =
+  | 'permission_denied'
+  | 'not_found'
+  | 'validation_failed'
+  | 'rate_limited'
+  | 'remote_error';
+
+export interface ScmCloseLinkedIssuesResult {
+  ok: boolean;
+  closed: number[];
+  errors: Array<{
+    issueNumber?: number;
+    code: ScmIssueErrorCode;
+    message: string;
+    status?: number;
+    missingPermission?: string;
+  }>;
+}
+
+export class ScmIssueError extends Error {
+  constructor(
+    readonly code: ScmIssueErrorCode,
+    message: string,
+    readonly status?: number,
+    readonly missingPermission?: string,
+  ) {
+    super(message);
+    this.name = 'ScmIssueError';
+  }
+}
+
+export function isScmIssueError(error: unknown): error is ScmIssueError {
+  return error instanceof ScmIssueError;
+}
+
+export interface ScmIssueAdapter {
+  listIssues(projectId: string, options?: ScmListIssuesOptions): Promise<ScmIssue[]>;
+  getIssue(projectId: string, issueNumber: number, options?: { includeComments?: boolean }): Promise<ScmIssueDetail>;
+  listLabels(projectId: string): Promise<ScmIssueLabel[]>;
+  createIssue(projectId: string, input: ScmCreateIssueInput): Promise<ScmIssue>;
+  commentIssue(projectId: string, issueNumber: number, body: string): Promise<ScmIssueComment>;
+  updateIssue(projectId: string, issueNumber: number, input: ScmUpdateIssueInput): Promise<ScmIssue>;
+  closeIssue(projectId: string, issueNumber: number, input?: ScmCloseIssueInput): Promise<ScmIssue>;
+  linkIssuesToChangeRequest(projectId: string, changeRequestNumber: number, issueNumbers: number[]): Promise<ScmLinkIssuesResult>;
+  listLinkedIssues(projectId: string, changeRequestNumber: number, options?: ScmListLinkedIssuesOptions): Promise<ScmLinkedIssue[]>;
+  closeUnmergedChangeRequestIssues(projectId: string, changeRequestNumber: number, options?: ScmCloseUnmergedIssuesOptions): Promise<ScmCloseLinkedIssuesResult>;
+}
+
 export interface ScmAdapter {
   readonly kind: ScmKind;
   readonly connection: ScmConnection;
   readonly botLogin: string;
   readonly botUserId?: string;
+  readonly issues?: ScmIssueAdapter;
   readChangeRequest(projectId: string, number: number, options?: { allowClosed?: boolean }): Promise<ChangeRequestSnapshot>;
   workspaceFetchPlan(changeRequest: ChangeRequestSnapshot): WorkspaceFetchPlan;
   verifyInboundComment(comment: InboundScmComment): Promise<ActorAuthorization>;
