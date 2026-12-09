@@ -10,8 +10,10 @@ import { normalizeSnapshot, saveSnapshot, saveVerification, verifySnapshot, supp
 import {
   normalizeCheckSuiteAutomationEvent,
   normalizePullRequestAutomationEvent,
+  normalizePullRequestClosedEvent,
   normalizePushAutomationEvent,
 } from '../github/automation-webhook.ts';
+import { closeUnmergedPrIssuesFromWebhook, type GitHubInstallationProvider } from '../runner/pr-closed-issues.ts';
 import { humanReply, type HumanReply } from '../github/comments.ts';
 import { persistInboundComment } from '../runner/inbound-verification.ts';
 import { hasEnabledWorkflowRulesForRepo, persistAutomationEvent } from '../runner/automation-evaluator.ts';
@@ -149,6 +151,27 @@ export function buildServer(config: ServerConfig, github: GitHubReader | undefin
     }
     const action = (payload as { action?: unknown } | null)?.action;
     if (event === 'pull_request') {
+      const closedEvent = action === 'closed' ? normalizePullRequestClosedEvent(payload, delivery) : null;
+      if (closedEvent && !closedEvent.merged) {
+        const result = await closeUnmergedPrIssuesFromWebhook(closedEvent, github as GitHubInstallationProvider | undefined);
+        request.log.info({
+          event,
+          action,
+          delivery_id: delivery,
+          repo: closedEvent.repo,
+          pr_number: closedEvent.pr_number,
+          status: 'unmerged_pr_issues_processed',
+          closed_count: result.closed.length,
+          error_count: result.errors.length,
+        });
+        return {
+          status: 'unmerged_pr_issues_processed',
+          delivery_id: delivery,
+          pr_number: closedEvent.pr_number,
+          closed_issues: result.closed,
+          ok: result.ok,
+        };
+      }
       const runtimeRoot = config.root ?? config.snapshotRoot;
       const automationEvent = normalizePullRequestAutomationEvent(payload, delivery);
       const automationEnabled = automationEvent

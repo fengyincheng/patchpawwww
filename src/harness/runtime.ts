@@ -30,10 +30,18 @@ import { createHumanHelp, humanHelpSkill, HumanHelpRequested } from '../tasks/hu
 import { loadOperation, renderOperation } from '../operation/load.ts';
 import { renderTemplate, type TemplateValue } from '../control-plane/templates.ts';
 import { ControlPlaneError } from '../control-plane/errors.ts';
-import type { CommandSnapshot } from '../control-plane/snapshots.ts';
+import { snapshotIssueConfig, type CommandSnapshot } from '../control-plane/snapshots.ts';
 import type { ResolvedModelSelection } from '../models/types.ts';
 import { resolveOutputBudget, type OutputBudget } from '../models/output-budget.ts';
 import { workspaceCommandEnvironment } from '../platform/command-environment.ts';
+import {
+  ALL_ISSUE_TOOL_NAMES,
+  createProgressiveIssueTools,
+  ISSUE_ACTIVATION_TOOL_NAME,
+  ISSUE_TOOL_NAMES,
+  issueToolsHint,
+  type IssueToolContext,
+} from './issue-tools.ts';
 import {
   convergenceInstruction,
   evaluateAgentTurnCompletion,
@@ -133,6 +141,9 @@ export interface TaskOptions {
   approvalMessage?: string;
   templateValues?: Record<string, TemplateValue>;
   tools?: ToolsInput; stopWhen?: () => boolean;
+  /** Optional progressive Issue tool context (enabled independently of workspace readOnly). */
+  issueContext?: IssueToolContext;
+  maxSteps?: number;
   /** Runtime-owned capability needed to complete a final reply. */
   finalAnswerCapability?: FinalAnswerCapability;
   /** New runs use opaque natural-language outcomes; false/absent is legacy compatibility only. */
@@ -248,6 +259,7 @@ function currentBaseTools(ws: WorkspaceState, currentBase: CurrentBaseSnapshot, 
 const READ_ONLY_CUSTOM_TOOLS = new Set([
   'read_pr_comments', 'read_ci_evidence', 'git_diff', 'reply_to_pr',
   'submit_stop_report', 'request_human_help', 'submit_conflict_proposal', 'validate_conflict_proposal',
+  ...ALL_ISSUE_TOOL_NAMES,
 ]);
 
 function taskTools(options: TaskOptions, readOnly: boolean) {
@@ -264,6 +276,12 @@ export function createTaskSession(options: TaskOptions) {
     || ['conversation'].includes(task);
   const readOnly = snapshotReadOnly || (options.readOnly ?? false);
   const help = createHumanHelp(trace, task);
+  const repoIssueConfig = snapshotIssueConfig(options.execution?.snapshot);
+  const issuesEnabled = (options.issueContext?.issuesEnabled ?? true) && repoIssueConfig.issuesEnabled;
+  const issuesMaxPerPr = options.issueContext?.issuesMaxPerPr ?? repoIssueConfig.issuesMaxPerPr;
+  const issueController = issuesEnabled && options.issueContext?.adapter
+    ? createProgressiveIssueTools(options.issueContext, trace, { maxIssuesPerPr: issuesMaxPerPr })
+    : undefined;
   const sessionId = `${task}-${randomUUID().slice(0, 8)}`;
   const outputBudget = options.execution?.outputBudget ?? resolveOutputBudget(options.execution?.modelSelection.provider.requestOptions ?? {});
   const model = createModel(trace, sessionId, options.execution?.modelSelection);
@@ -282,9 +300,10 @@ export function createTaskSession(options: TaskOptions) {
   const staticInstructions = options.execution
     ? `${snapshotInstructions(options.execution, options.templateValues, permissionPhase)}${options.approvalMessage ? `\n\n${options.approvalMessage}` : ''}`
     : `${options.prompt}\n${humanHelpSkill}\n${loadOperation('shared')}`;
-  const agentInstructions = `${staticInstructions}\nNative tool output is capped at ${contextPolicy.toolOutputTokens} tokens. Use offset/limit or focused search when truncated; suggested read size ${contextPolicy.suggestedReadLines} lines.`;
+  const agentInstructions = `${staticInstructions}\nNative tool output is capped at ${contextPolicy.toolOutputTokens} tokens. Use offset/limit or focused search when truncated; suggested read size ${contextPolicy.suggestedReadLines} lines.${issueController ? `\n${issueToolsHint(issueController.maxIssuesPerPr)}` : ''}`;
   const agentTools = {
     ...taskTools(options, readOnly),
+    ...(issueController ? issueController.tools : {}),
     ...(options.currentBase && ['review', 'conversation', 'custom', 'conflict'].includes(task) ? currentBaseTools(ws, options.currentBase, trace) : {}),
     submit_stop_report: createTool({ id: 'submit_stop_report', description: 'Report progress after a human /stop request; preserve unfinished work and wait for further instructions.',
       inputSchema: z.object({ summary: z.string().min(1).max(12000) }),
@@ -415,7 +434,7 @@ export function createTaskSession(options: TaskOptions) {
     });
     const inputIds = new Set(envelope.messages.map(msg => msg.id));
 
-    const maxSteps = phase === 'execution' ? budget.maxSteps
+    const maxSteps = phase === 'execution' ? (options.maxSteps ?? budget.maxSteps)
       : phase === 'final_answer' ? budget.finalAnswerSteps : budget.closeoutSteps;
     const activeTools = phase === 'stop' ? ['submit_stop_report']
       : phase === 'closeout' ? ['request_human_help', 'submit_task_closeout', ...(options.repairBudget ? ['request_repair_verification'] : [])]
@@ -453,7 +472,13 @@ export function createTaskSession(options: TaskOptions) {
             ...(projectedMessages ? { messages: projectedMessages } : {}),
           };
         }
-        const normalTools = Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => name !== 'submit_stop_report'));
+        const issueToolSet = new Set<string>(ISSUE_TOOL_NAMES);
+        const normalTools = Object.fromEntries(Object.entries(tools ?? {}).filter(([name]) => {
+          if (name === 'submit_stop_report') return false;
+          if (!issueController) return true;
+          if (!issueController.isActivated()) return !issueToolSet.has(name);
+          return name !== ISSUE_ACTIVATION_TOOL_NAME;
+        }));
         const remaining = maxSteps - stepNumber;
         if (remaining !== Math.min(10, maxSteps) && remaining !== 3) {
           return {

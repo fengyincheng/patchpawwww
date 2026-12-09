@@ -43,6 +43,7 @@ import type { AutomationTriggerRecord } from './communication-types.ts';
 import * as controlPlaneModule from '../control-plane/index.ts';
 const { bootstrapControlPlane, getCommand, getProvider, getRepositoryByName, getRepositoryByStorageKey, openControlPlaneDb } = controlPlaneModule;
 import type { ControlPlaneDb } from '../control-plane/db.ts';
+import { snapshotIssueConfig } from '../control-plane/snapshots.ts';
 import type { RuntimeExecution } from '../harness/runtime.ts';
 import { classifyRunFailure, terminalStatusForFailure } from './failures.ts';
 import {
@@ -672,7 +673,21 @@ export async function runPullRequest(config: { appId?: number; privateKey?: stri
         : undefined;
     const triggerTier = (framedTier && framedTier !== 'unknown' ? framedTier : undefined)
       ?? await resolveActorTierById(triggeringComment?.author_id);
+    const snapshotIssue = snapshotIssueConfig(preparedRuntimeExecution.snapshot);
+    const issuesEnabled = preparedRuntimeExecution.snapshot.repository.issues_enabled ?? repository.issuesEnabled ?? snapshotIssue.issuesEnabled;
+    const issuesMaxPerPr = preparedRuntimeExecution.snapshot.repository.issues_max_per_pr ?? repository.issuesMaxPerPr ?? snapshotIssue.issuesMaxPerPr;
+    const issueContext = adapter.issues ? {
+      adapter: adapter.issues,
+      projectId,
+      repo: currentChangeRequest.repository.pathWithNamespace,
+      prNumber: number,
+      prUrl: currentChangeRequest.changeRequest.webUrl,
+      commitSha: currentChangeRequest.source.sha,
+      issuesEnabled,
+      issuesMaxPerPr,
+    } : undefined;
     const taskOptions = { task, prompt: '', ws, trace, runId, currentBase, execution: preparedRuntimeExecution, permissionPhase,
+      issueContext,
       approvalMessage: genericApprovalWrite ? '用户批准了你的计划' : undefined,
       preventGitPush: snapshot.command?.permission !== 'read_only',
       prMemory: {
