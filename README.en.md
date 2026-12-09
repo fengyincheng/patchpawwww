@@ -89,8 +89,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 | Checks | Read-only | Read check results |
 | Actions | Read-only | Read workflow runs, jobs and failure logs |
 | Workflows | No access by default; Read and write only for workflow edits | Push changes under `.github/workflows/*` |
+| Issues | Optional: Read and write (leave No access if unused) | Inspect, create, label, comment on, and close GitHub Issues |
 
-Leave other permissions at No access, including organization/account permissions and Administration. A separate Issues write grant is not needed for the current PR comment flow: GitHub accepts Pull requests write permission for that endpoint. GitHub grants and individual command permissions are separate controls.
+Leave other permissions at No access, including organization/account permissions and Administration. A separate Issues write grant is not needed for ordinary PR comments: GitHub accepts Pull requests write permission for that endpoint. **Issues: Read and write** is an optional permission to enable automatic Issue creation, labeling, commenting, and PR linking; omitting it degrades gracefully without failing reviews or other tasks. You can toggle Issue tools and configure the per-PR creation cap (default 7) in the repository overview in the web console. GitHub grants and individual command permissions are separate controls.
 
 ### Events and installation
 

@@ -4,6 +4,12 @@ import { join } from 'node:path';
 import { patchpawPaths } from '../config/paths.ts';
 import { ControlPlaneError } from './errors.ts';
 import { outputContractForTemplate } from './templates.ts';
+import {
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  MAX_REPOSITORY_ISSUES_MAX_PER_PR,
+  MIN_REPOSITORY_ISSUES_MAX_PER_PR,
+} from './types.ts';
 
 function normalizeLineEndings(value: string) {
   return value.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
@@ -46,7 +52,12 @@ export interface CommandSnapshot {
     workspace_freshness_verified: true;
   };
   execution_id: string;
-  repository: { id: string; full_name: string };
+  repository: {
+    id: string;
+    full_name: string;
+    issues_enabled?: boolean;
+    issues_max_per_pr?: number;
+  };
   target: SnapshotTarget;
   template_type: 'conversation' | 'custom' | 'review' | 'repair' | 'ci' | 'conflict';
   command?: { id: string; slash_name: string; revision: number; execution_type: string; permission: 'read_only' | 'read_write' | 'read_write_approval'; enabled: boolean };
@@ -97,6 +108,16 @@ export function sha256Canonical(value: unknown) {
 function snapshotPayload(snapshot: CommandSnapshot) {
   const { snapshot_sha256: _ignored, ...payload } = snapshot;
   return payload;
+}
+
+export function snapshotIssueConfig(snapshot?: Pick<CommandSnapshot, 'repository'>): {
+  issuesEnabled: boolean;
+  issuesMaxPerPr: number;
+} {
+  return {
+    issuesEnabled: snapshot?.repository?.issues_enabled ?? DEFAULT_REPOSITORY_ISSUES_ENABLED,
+    issuesMaxPerPr: snapshot?.repository?.issues_max_per_pr ?? DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  };
 }
 
 export function snapshotSha256(snapshot: CommandSnapshot) {
@@ -177,6 +198,17 @@ export function validateCommandSnapshot(input: unknown, options: { allowLegacy?:
   if (!snapshot.repository?.id || !snapshot.repository.full_name || !snapshot.provider?.id || !snapshot.provider.type ||
       !snapshot.provider.base_url || !snapshot.provider.credential_ref || !snapshot.provider.model?.id || !snapshot.provider.model.identifier) {
     snapshotError('snapshot_corrupt', 'Command snapshot is missing provider or repository identity.');
+  }
+  if (snapshot.repository.issues_enabled !== undefined && typeof snapshot.repository.issues_enabled !== 'boolean') {
+    snapshotError('snapshot_corrupt', 'Command snapshot repository issues_enabled flag is invalid.', 'repository.issues_enabled');
+  }
+  if (
+    snapshot.repository.issues_max_per_pr !== undefined &&
+    (!Number.isSafeInteger(snapshot.repository.issues_max_per_pr)
+      || snapshot.repository.issues_max_per_pr < MIN_REPOSITORY_ISSUES_MAX_PER_PR
+      || snapshot.repository.issues_max_per_pr > MAX_REPOSITORY_ISSUES_MAX_PER_PR)
+  ) {
+    snapshotError('snapshot_corrupt', 'Command snapshot repository issues_max_per_pr is invalid.', 'repository.issues_max_per_pr');
   }
   if (!/^env:[A-Z_][A-Z0-9_]*$/.test(snapshot.provider.credential_ref) && !/^slot:provider\/[A-Za-z0-9-]+$/.test(snapshot.provider.credential_ref)) {
     snapshotError('snapshot_corrupt', 'Command snapshot credential reference is invalid.', 'credential_ref');

@@ -173,7 +173,13 @@ async function resolveInTransaction(transaction: ControlPlaneTransaction, input:
   }
   const snapshot: CommandSnapshot = {
     schema_version: COMMAND_SNAPSHOT_SCHEMA_VERSION, snapshot_id: `snap-${createId()}`, snapshot_origin: 'control_plane', execution_id: input.executionId,
-    repository: { id: repository.id, full_name: repository.fullNameNormalized }, target: input.kind, template_type: executionType,
+    repository: {
+      id: repository.id,
+      full_name: repository.fullNameNormalized,
+      issues_enabled: repository.issuesEnabled,
+      issues_max_per_pr: repository.issuesMaxPerPr,
+    },
+    target: input.kind, template_type: executionType,
     ...(input.kind === 'command'
       ? { command: { id: loaded.target!.id, slash_name: loaded.target!.slashName, revision: loaded.target!.revision,
         execution_type: loaded.target!.executionType, permission: loaded.target!.permission, enabled: loaded.target!.enabled } }

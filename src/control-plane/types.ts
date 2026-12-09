@@ -14,6 +14,11 @@ export type WorkflowTriggerType = typeof WORKFLOW_TRIGGER_TYPES[number];
 export type AssetScope = 'public' | 'repository';
 export type BindingKind = 'main' | 'common' | 'auxiliary';
 
+export const DEFAULT_REPOSITORY_ISSUES_ENABLED = true;
+export const DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR = 7;
+export const MIN_REPOSITORY_ISSUES_MAX_PER_PR = 1;
+export const MAX_REPOSITORY_ISSUES_MAX_PER_PR = 50;
+
 export interface Repository {
   id: string;
   fullNameNormalized: string;
@@ -25,6 +30,8 @@ export interface Repository {
   webUrl: string | null;
   cloneUrl: string | null;
   storageKey: string;
+  issuesEnabled: boolean;
+  issuesMaxPerPr: number;
   revision: number;
   createdAt: string;
   updatedAt: string;
@@ -204,6 +211,14 @@ export interface RepositoryInput {
   webUrl?: string | null;
   cloneUrl?: string | null;
   storageKey?: string;
+  issuesEnabled?: boolean;
+  issuesMaxPerPr?: number;
+}
+
+export interface RepositoryPatch {
+  displayName?: string;
+  issuesEnabled?: boolean;
+  issuesMaxPerPr?: number;
 }
 
 export interface ScmConnectionInput {

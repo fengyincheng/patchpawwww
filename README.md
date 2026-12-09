@@ -91,8 +91,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 | Checks | Read-only | 读取检查结果 |
 | Actions | Read-only | 读取 workflow、job 和失败日志 |
 | Workflows | 默认 No access；需要修改 `.github/workflows/*` 时开启 Read and write | 推送 workflow 文件改动 |
+| Issues | 可选：Read and write（不需要自动管理 Issue 时保持 No access） | 在命令和对话中读取、创建、打标签、评论和关闭 GitHub Issue |
 
-其他权限保持 No access，包括 Organization permissions、Account permissions、Administration。当前处理 PR 普通评论，Pull requests 写权限可用于该评论接口，**不需要另开 Issues 写权限**。App 的写权限与控制台命令的读写权限是两个层次：拥有推送权限不等于每个命令都会推送。
+其他权限保持 No access，包括 Organization permissions、Account permissions、Administration。处理 PR 普通评论只需 Pull requests 写权限，**不需要另开 Issues 权限**。仅当你希望 PatchPaw 在命令或对话中自动创建、打标签、关联并关闭 GitHub Issue 时，才需开启可选的 `Issues: Read and write`；若省略该权限，系统会优雅降级，不会导致 `/review` 或其他主任务失败。可以在控制台仓库概览页开关 Issue 工具并设置每个 PR 的创建上限（默认 7）。App 的写权限与控制台命令的读写权限是两个层次：拥有推送权限不等于每个命令都会推送。
 
 ### Subscribe to events
 

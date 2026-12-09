@@ -1,7 +1,41 @@
 import { ControlPlaneDb, isoNow, type ControlPlaneTransaction } from './db.ts';
 import { assertExpectedRevision, ControlPlaneError, isDbConstraint, notFound, rethrowConstraint } from './errors.ts';
 import { createId, normalizeRepositoryName, repositoryStorageKey } from './common.ts';
-import type { ExpectedRevision, Repository, RepositoryInput } from './types.ts';
+import {
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  MAX_REPOSITORY_ISSUES_MAX_PER_PR,
+  MIN_REPOSITORY_ISSUES_MAX_PER_PR,
+  type ExpectedRevision,
+  type Repository,
+  type RepositoryInput,
+  type RepositoryPatch,
+} from './types.ts';
+
+export function normalizeIssuesEnabled(value: unknown, fallback = DEFAULT_REPOSITORY_ISSUES_ENABLED): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') {
+    throw new ControlPlaneError('invalid_configuration', 'issues_enabled must be a boolean.', 'issues_enabled');
+  }
+  return value;
+}
+
+export function normalizeIssuesMaxPerPr(value: unknown, fallback = DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR): number {
+  if (value === undefined) return fallback;
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_REPOSITORY_ISSUES_MAX_PER_PR ||
+    value > MAX_REPOSITORY_ISSUES_MAX_PER_PR
+  ) {
+    throw new ControlPlaneError(
+      'invalid_configuration',
+      `issues_max_per_pr must be an integer between ${MIN_REPOSITORY_ISSUES_MAX_PER_PR} and ${MAX_REPOSITORY_ISSUES_MAX_PER_PR}.`,
+      'issues_max_per_pr',
+    );
+  }
+  return value;
+}
 
 export async function getRepository(db: ControlPlaneDb, id: string) {
   return db.data.getRepositoryById(id);
@@ -29,6 +63,8 @@ export async function listRepositories(db: ControlPlaneDb) {
 export async function createRepository(db: ControlPlaneDb, input: RepositoryInput) {
   const fullNameNormalized = input.scmKind === 'gitlab' ? repositoryStorageKey(input) : normalizeRepositoryName(input.fullName);
   const storage = input.storageKey ?? repositoryStorageKey(input);
+  const issuesEnabled = normalizeIssuesEnabled(input.issuesEnabled, DEFAULT_REPOSITORY_ISSUES_ENABLED);
+  const issuesMaxPerPr = normalizeIssuesMaxPerPr(input.issuesMaxPerPr, DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR);
   const now = isoNow();
   const repository: Repository = {
     id: createId(),
@@ -41,6 +77,8 @@ export async function createRepository(db: ControlPlaneDb, input: RepositoryInpu
     webUrl: input.webUrl ?? null,
     cloneUrl: input.cloneUrl ?? null,
     storageKey: storage,
+    issuesEnabled,
+    issuesMaxPerPr,
     revision: 1,
     createdAt: now,
     updatedAt: now,
@@ -54,16 +92,18 @@ export async function createRepository(db: ControlPlaneDb, input: RepositoryInpu
   return repository;
 }
 
-export async function updateRepository(db: ControlPlaneDb, id: string, patch: { displayName?: string }, options: ExpectedRevision = {}) {
+export async function updateRepository(db: ControlPlaneDb, id: string, patch: RepositoryPatch, options: ExpectedRevision = {}) {
   return db.transaction(async transaction => updateRepositoryInTransaction(transaction, id, patch, options));
 }
 
-export async function updateRepositoryInTransaction(transaction: ControlPlaneTransaction, id: string, patch: { displayName?: string }, options: ExpectedRevision = {}) {
+export async function updateRepositoryInTransaction(transaction: ControlPlaneTransaction, id: string, patch: RepositoryPatch, options: ExpectedRevision = {}) {
   const current = await transaction.data.getRepositoryById(id);
   if (!current) notFound('Repository', id);
   assertExpectedRevision(current.revision, options.expectedRevision, 'Repository');
   const displayName = patch.displayName?.trim() || current.displayName;
-  const updated = await transaction.data.updateRepositoryDisplayName(id, displayName, isoNow());
+  const issuesEnabled = normalizeIssuesEnabled(patch.issuesEnabled, current.issuesEnabled);
+  const issuesMaxPerPr = normalizeIssuesMaxPerPr(patch.issuesMaxPerPr, current.issuesMaxPerPr);
+  const updated = await transaction.data.updateRepository(id, { displayName, issuesEnabled, issuesMaxPerPr }, isoNow());
   if (!updated) notFound('Repository', id);
   return updated;
 }

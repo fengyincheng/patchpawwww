@@ -1,19 +1,21 @@
 import type { PgQueryResult, PgRow } from '../db/pool.ts';
-import type {
-  BootstrapMarker,
-  BootstrapMarkerState,
-  Command,
-  ConversationProfile,
-  PromptAsset,
-  PromptBinding,
-  Provider,
-  ProviderModel,
-  Repository,
-  ScmConnection,
-  SkillAsset,
-  SkillBinding,
-  WorkflowRule,
-  WorkflowTriggerType,
+import {
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  type BootstrapMarker,
+  type BootstrapMarkerState,
+  type Command,
+  type ConversationProfile,
+  type PromptAsset,
+  type PromptBinding,
+  type Provider,
+  type ProviderModel,
+  type Repository,
+  type ScmConnection,
+  type SkillAsset,
+  type SkillBinding,
+  type WorkflowRule,
+  type WorkflowTriggerType,
 } from './types.ts';
 import type {
   ActorPermissionTier,
@@ -123,6 +125,14 @@ export function cloneInMemoryControlPlaneState(source: InMemoryControlPlaneState
   };
 }
 
+function withRepositoryDefaults(repo: Repository): Repository {
+  return {
+    ...structuredClone(repo),
+    issuesEnabled: repo.issuesEnabled ?? DEFAULT_REPOSITORY_ISSUES_ENABLED,
+    issuesMaxPerPr: repo.issuesMaxPerPr ?? DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  };
+}
+
 function uniqueConstraintError(message: string): Error {
   return Object.assign(new Error(`duplicate key value violates unique constraint: ${message}`), { code: '23505' });
 }
@@ -154,14 +164,14 @@ export class InMemoryControlPlaneDataPort implements ControlPlaneDataPort {
 
   async getRepositoryById(id: string) {
     const found = this.state.repositories.get(id);
-    return found ? structuredClone(found) : undefined;
+    return found ? withRepositoryDefaults(found) : undefined;
   }
 
   async getRepositoryByName(fullNameNormalized: string) {
     const needle = fullNameNormalized.trim().toLowerCase();
     for (const repo of this.state.repositories.values()) {
       if (repo.fullNameNormalized.toLowerCase() === needle && repo.scmKind === 'github') {
-        return structuredClone(repo);
+        return withRepositoryDefaults(repo);
       }
     }
     return undefined;
@@ -169,7 +179,7 @@ export class InMemoryControlPlaneDataPort implements ControlPlaneDataPort {
 
   async getRepositoryByStorageKey(storageKey: string) {
     for (const repo of this.state.repositories.values()) {
-      if (repo.storageKey === storageKey) return structuredClone(repo);
+      if (repo.storageKey === storageKey) return withRepositoryDefaults(repo);
     }
     return undefined;
   }
@@ -177,7 +187,7 @@ export class InMemoryControlPlaneDataPort implements ControlPlaneDataPort {
   async getRepositoryByRemote(connectionId: string, remoteProjectId: string) {
     for (const repo of this.state.repositories.values()) {
       if (repo.connectionId === connectionId && repo.remoteProjectId === remoteProjectId) {
-        return structuredClone(repo);
+        return withRepositoryDefaults(repo);
       }
     }
     return undefined;
@@ -186,7 +196,7 @@ export class InMemoryControlPlaneDataPort implements ControlPlaneDataPort {
   async listRepositories() {
     return [...this.state.repositories.values()]
       .sort((a, b) => a.fullNameNormalized.localeCompare(b.fullNameNormalized))
-      .map(item => structuredClone(item));
+      .map(item => withRepositoryDefaults(item));
   }
 
   async insertRepository(repo: Repository) {
@@ -199,15 +209,27 @@ export class InMemoryControlPlaneDataPort implements ControlPlaneDataPort {
         throw uniqueConstraintError('repositories_connection_remote');
       }
     }
-    this.state.repositories.set(repo.id, structuredClone(repo));
+    this.state.repositories.set(repo.id, withRepositoryDefaults(repo));
   }
 
-  async updateRepositoryDisplayName(id: string, displayName: string, updatedAt: string) {
+  async updateRepository(
+    id: string,
+    patch: Partial<Pick<Repository, 'displayName' | 'issuesEnabled' | 'issuesMaxPerPr'>>,
+    updatedAt: string,
+  ) {
     const existing = this.state.repositories.get(id);
     if (!existing) return undefined;
-    const next: Repository = { ...existing, displayName, revision: existing.revision + 1, updatedAt };
+    const base = withRepositoryDefaults(existing);
+    const next: Repository = {
+      ...base,
+      ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
+      ...(patch.issuesEnabled !== undefined ? { issuesEnabled: patch.issuesEnabled } : {}),
+      ...(patch.issuesMaxPerPr !== undefined ? { issuesMaxPerPr: patch.issuesMaxPerPr } : {}),
+      revision: base.revision + 1,
+      updatedAt,
+    };
     this.state.repositories.set(id, next);
-    return structuredClone(next);
+    return withRepositoryDefaults(next);
   }
 
   async bumpRepository(id: string, updatedAt: string) {

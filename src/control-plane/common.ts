@@ -2,7 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { ControlPlaneError, invalid, notFound } from './errors.ts';
 import { booleanValue, isoNow, jsonValue, numberValue, optionalNumberValue, rowValue, textValue, type ControlPlaneDb, type ControlPlaneTransaction } from './db.ts';
 import type { PgRow } from '../db/pool.ts';
-import type { BootstrapMarker, BootstrapMarkerState, Repository } from './types.ts';
+import {
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  type BootstrapMarker,
+  type BootstrapMarkerState,
+  type Repository,
+} from './types.ts';
 import { storageKey as scmStorageKey } from '../scm/identity.ts';
 
 export const RESERVED_COMMAND_NAMES = new Set(['stop', 'close', 'approval', 'approve', 'confict']);
@@ -64,6 +70,11 @@ export function repositoryFromRow(row: PgRow): Repository {
     webUrl: rowValue(row, 'web_url') === null || rowValue(row, 'web_url') === undefined ? null : textValue(row, 'web_url'),
     cloneUrl: rowValue(row, 'clone_url') === null || rowValue(row, 'clone_url') === undefined ? null : textValue(row, 'clone_url'),
     storageKey: textValue(row, 'storage_key', textValue(row, 'full_name_normalized')),
+    issuesEnabled:
+      rowValue(row, 'issues_enabled') === null || rowValue(row, 'issues_enabled') === undefined
+        ? DEFAULT_REPOSITORY_ISSUES_ENABLED
+        : booleanValue(row, 'issues_enabled'),
+    issuesMaxPerPr: optionalNumberValue(row, 'issues_max_per_pr') ?? DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
     createdAt: textValue(row, 'created_at'), updatedAt: textValue(row, 'updated_at'),
   };
 }
