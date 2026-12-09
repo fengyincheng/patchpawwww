@@ -23,23 +23,25 @@ import {
   skillAssets,
   workflowRules,
 } from '../db/schema.ts';
-import type {
-  BootstrapMarker,
-  BootstrapMarkerState,
-  Command,
-  ConversationProfile,
-  PromptAsset,
-  PromptBinding,
-  Provider,
-  ProviderModel,
-  Repository,
-  ScmConnection,
-  SkillAsset,
-  SkillBinding,
-  WorkflowRule,
-  WorkflowRuleFilters,
-  WorkflowRuleGuardrails,
-  WorkflowTriggerType,
+import {
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  type BootstrapMarker,
+  type BootstrapMarkerState,
+  type Command,
+  type ConversationProfile,
+  type PromptAsset,
+  type PromptBinding,
+  type Provider,
+  type ProviderModel,
+  type Repository,
+  type ScmConnection,
+  type SkillAsset,
+  type SkillBinding,
+  type WorkflowRule,
+  type WorkflowRuleFilters,
+  type WorkflowRuleGuardrails,
+  type WorkflowTriggerType,
 } from './types.ts';
 import type {
   ActorPermissionTier,
@@ -72,6 +74,8 @@ function mapRepository(row: typeof repositories.$inferSelect): Repository {
     webUrl: row.webUrl ?? null,
     cloneUrl: row.cloneUrl ?? null,
     storageKey: row.storageKey,
+    issuesEnabled: row.issuesEnabled ?? DEFAULT_REPOSITORY_ISSUES_ENABLED,
+    issuesMaxPerPr: row.issuesMaxPerPr ?? DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
     revision: row.revision,
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
@@ -388,16 +392,28 @@ export class PgControlPlaneDataPort implements ControlPlaneDataPort {
       webUrl: repo.webUrl,
       cloneUrl: repo.cloneUrl,
       storageKey: repo.storageKey,
+      issuesEnabled: repo.issuesEnabled,
+      issuesMaxPerPr: repo.issuesMaxPerPr,
       revision: repo.revision,
       createdAt: new Date(repo.createdAt),
       updatedAt: new Date(repo.updatedAt),
     });
   }
 
-  async updateRepositoryDisplayName(id: string, displayName: string, updatedAt: string) {
+  async updateRepository(
+    id: string,
+    patch: Partial<Pick<Repository, 'displayName' | 'issuesEnabled' | 'issuesMaxPerPr'>>,
+    updatedAt: string,
+  ) {
     const rows = await this.db
       .update(repositories)
-      .set({ displayName, revision: sql`${repositories.revision} + 1`, updatedAt: new Date(updatedAt) })
+      .set({
+        ...(patch.displayName !== undefined ? { displayName: patch.displayName } : {}),
+        ...(patch.issuesEnabled !== undefined ? { issuesEnabled: patch.issuesEnabled } : {}),
+        ...(patch.issuesMaxPerPr !== undefined ? { issuesMaxPerPr: patch.issuesMaxPerPr } : {}),
+        revision: sql`${repositories.revision} + 1`,
+        updatedAt: new Date(updatedAt),
+      })
       .where(eq(repositories.id, id))
       .returning();
     return rows[0] ? mapRepository(rows[0]) : undefined;

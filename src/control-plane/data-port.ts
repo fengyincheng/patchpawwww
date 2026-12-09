@@ -53,7 +53,11 @@ export interface ControlPlaneDataPort {
   getRepositoryByRemote(connectionId: string, remoteProjectId: string): Promise<Repository | undefined>;
   listRepositories(): Promise<Repository[]>;
   insertRepository(repo: Repository): Promise<void>;
-  updateRepositoryDisplayName(id: string, displayName: string, updatedAt: string): Promise<Repository | undefined>;
+  updateRepository(
+    id: string,
+    patch: Partial<Pick<Repository, 'displayName' | 'issuesEnabled' | 'issuesMaxPerPr'>>,
+    updatedAt: string,
+  ): Promise<Repository | undefined>;
   bumpRepository(id: string, updatedAt: string): Promise<boolean>;
   countRepositoryRefs(id: string): Promise<number>;
   deleteRepository(id: string): Promise<boolean>;

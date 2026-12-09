@@ -37,6 +37,25 @@ const prLifecycleSchema = z.object({
   }),
 });
 
+const prClosedSchema = z.object({
+  action: z.literal('closed'),
+  installation: z.object({ id: z.number().int().positive() }),
+  repository: z.object({ id: z.number().int().positive(), full_name: fullNameSchema }),
+  pull_request: z.object({
+    number: z.number().int().positive(),
+    merged: z.boolean(),
+  }),
+});
+
+export interface NormalizedPrClosedEvent {
+  event_kind: 'pr_closed';
+  delivery_id: string;
+  installation_id: number;
+  repo: string;
+  pr_number: number;
+  merged: boolean;
+}
+
 const checkSuiteSchema = z.object({
   action: z.literal('completed'),
   installation: z.object({ id: z.number().int().positive() }),
@@ -165,6 +184,22 @@ export function normalizePullRequestAutomationEvent(
     head_repo: pr.head.repo?.full_name?.toLowerCase() ?? null,
     mergeable: pr.mergeable ?? null,
     mergeable_state: pr.mergeable_state ?? null,
+  };
+}
+
+export function normalizePullRequestClosedEvent(
+  payload: unknown,
+  delivery: string,
+): NormalizedPrClosedEvent | null {
+  const parsed = prClosedSchema.safeParse(payload);
+  if (!parsed.success) return null;
+  return {
+    event_kind: 'pr_closed',
+    delivery_id: delivery,
+    installation_id: parsed.data.installation.id,
+    repo: parsed.data.repository.full_name.toLowerCase(),
+    pr_number: parsed.data.pull_request.number,
+    merged: parsed.data.pull_request.merged,
   };
 }
 

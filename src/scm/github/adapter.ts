@@ -1,10 +1,11 @@
 import type { Octokit } from '@octokit/rest';
 import { readCI as readGitHubCI, failureEvidence as readGitHubFailureEvidence } from '../../github/ci.ts';
+import { createGitHubIssueAdapter } from '../../github/issues.ts';
 import { publishReview as publishGitHubReview } from '../../github/review-publisher.ts';
 import { storageKey } from '../identity.ts';
 import type {
   ActorAuthorization, ChangeRequestSnapshot, InboundScmComment, ScmAdapter, ScmCiState,
-  ScmConnection, ScmDeliveryReceipt,
+  ScmConnection, ScmDeliveryReceipt, ScmIssueAdapter,
 } from '../types.ts';
 import type { ReviewPayload } from '../../tasks/review/result.ts';
 
@@ -62,11 +63,13 @@ export class GitHubAdapter implements ScmAdapter {
   readonly connection: ScmConnection;
   readonly botLogin: string;
   readonly botUserId?: string;
+  readonly issues: ScmIssueAdapter;
 
   constructor(readonly client: Octokit, botLogin: string, connection: ScmConnection = githubConnection()) {
     this.connection = { ...connection, botLogin };
     this.botLogin = botLogin;
     this.botUserId = this.connection.botUserId ?? undefined;
+    this.issues = createGitHubIssueAdapter(client);
   }
 
   async readChangeRequest(projectId: string, number: number, options: { allowClosed?: boolean } = {}): Promise<ChangeRequestSnapshot> {

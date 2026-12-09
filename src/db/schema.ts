@@ -51,11 +51,14 @@ export const repositories = pgTable('repositories', {
   webUrl: text('web_url'),
   cloneUrl: text('clone_url'),
   storageKey: text('storage_key').notNull().default(''),
+  issuesEnabled: boolean('issues_enabled').notNull().default(true),
+  issuesMaxPerPr: integer('issues_max_per_pr').notNull().default(7),
   revision: integer('revision').notNull().default(1),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull(),
 }, table => [
   check('repositories_scm_kind_check', sql`${table.scmKind} IN ('github', 'gitlab')`),
+  check('repositories_issues_max_per_pr_check', sql`${table.issuesMaxPerPr} >= 1 AND ${table.issuesMaxPerPr} <= 50`),
   check('repositories_revision_check', sql`${table.revision} > 0`),
   uniqueIndex('repositories_full_name_lower_uidx').on(sql`lower(${table.fullNameNormalized})`),
   uniqueIndex('repositories_connection_remote')

@@ -12,6 +12,8 @@ export interface Repository {
   id: string;
   full_name: string;
   display_name: string;
+  issues_enabled?: boolean;
+  issues_max_per_pr?: number;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -22,6 +24,12 @@ export interface Repository {
   web_url?: string | null;
   clone_url?: string | null;
   storage_key?: string;
+}
+
+export interface RepositoryPatchPayload {
+  display_name?: string;
+  issues_enabled?: boolean;
+  issues_max_per_pr?: number;
 }
 
 export interface ScmConnection {
@@ -385,7 +393,10 @@ export const adminApi = {
   verifyScmConnection: (connection: ScmConnection) => request<{ status: string; bot?: { id: string; login: string }; projects?: Array<{ id: string; path_with_namespace?: string }> }>(`/api/admin/scm-connections/${encodeURIComponent(connection.id)}/verify`, json({})),
   repository: (repo: string) => request<Repository>(`/api/admin/repositories/${encodedRepo(repo)}`),
   bootstrap: (repo: string, displayName?: string) => request<BootstrapResult>(`/api/admin/repositories/${encodedRepo(repo)}/bootstrap`, json(displayName ? { display_name: displayName } : {})),
-  updateRepository: (repo: Repository, displayName: string) => request<Repository>(`/api/admin/repositories/${encodedRepo(repo.id)}`, patch({ display_name: displayName, expected_revision: repo.revision })),
+  updateRepository: (repo: Repository, patchOrDisplayName: string | RepositoryPatchPayload) => {
+    const body = typeof patchOrDisplayName === 'string' ? { display_name: patchOrDisplayName } : patchOrDisplayName;
+    return request<Repository>(`/api/admin/repositories/${encodedRepo(repo.id)}`, patch({ ...body, expected_revision: repo.revision }));
+  },
   publicPrompts: () => request<PromptAsset[]>('/api/admin/prompts/public'),
   createPublicPrompt: (body: PromptPayload) => request<PromptAsset>('/api/admin/prompts/public', json(body)),
   updatePublicPrompt: (asset: PromptAsset, body: PromptPayload) => request<PromptAsset>(`/api/admin/prompts/public/${asset.id}`, patch({ ...body, expected_revision: asset.revision })),

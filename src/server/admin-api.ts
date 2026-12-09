@@ -93,6 +93,10 @@ import {
   createManualMemoryItem,
   updateMemoryItem,
   deleteMemoryItem,
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  MIN_REPOSITORY_ISSUES_MAX_PER_PR,
+  MAX_REPOSITORY_ISSUES_MAX_PER_PR,
 } from '../control-plane/index.ts';
 import { closeCommunicationStore, openCommunicationStore } from '../runner/communication-store.ts';
 import type { AutomationTriggerRecord, AutomationTriggerStatus } from '../runner/communication-types.ts';
@@ -124,6 +128,8 @@ export interface AdminRepositoryDto {
   id: string;
   full_name: string;
   display_name: string;
+  issues_enabled: boolean;
+  issues_max_per_pr: number;
   revision: number;
   created_at: string;
   updated_at: string;
@@ -391,7 +397,20 @@ const publicPromptCreateSchema = z.object(promptFields).strict();
 const publicPromptPatchSchema = z.object({ ...promptFields, expected_revision: revisionSchema.optional() }).partial().strict();
 const publicSkillCreateSchema = z.object(skillFields).strict();
 const publicSkillPatchSchema = z.object({ ...skillFields, expected_revision: revisionSchema.optional() }).partial().strict();
-const repositoryCreateSchema = z.object({ display_name: z.string().max(200).optional() }).strict();
+const repositoryCreateSchema = z.object({
+  display_name: z.string().max(200).optional(),
+  issues_enabled: z.boolean().optional(),
+  issues_max_per_pr: z.number().int().min(MIN_REPOSITORY_ISSUES_MAX_PER_PR).max(MAX_REPOSITORY_ISSUES_MAX_PER_PR).optional(),
+}).strict();
+const repositoryPatchSchema = z.object({
+  display_name: z.string().max(200).optional(),
+  issues_enabled: z.boolean().optional(),
+  issues_max_per_pr: z.number().int().min(MIN_REPOSITORY_ISSUES_MAX_PER_PR).max(MAX_REPOSITORY_ISSUES_MAX_PER_PR).optional(),
+  expected_revision: revisionSchema.optional(),
+}).strict().refine(
+  value => value.display_name !== undefined || value.issues_enabled !== undefined || value.issues_max_per_pr !== undefined,
+  { message: 'At least one repository setting field is required.' },
+);
 const copySchema = z.object({ replace: z.boolean().optional(), expected_repository_revision: revisionSchema.optional() }).strict();
 const providerCreateSchema = z.object({
   type: z.enum(['zhipu', 'deepseek', 'openrouter', 'kimi', 'qwen']), display_name: z.string().max(200),
@@ -746,11 +765,34 @@ function profileDto(profile: ConversationProfile): AdminConversationProfileDto {
       position: binding.position, enabled: binding.enabled })), created_at: profile.createdAt, updated_at: profile.updatedAt };
 }
 
-function repositoryDto(repository: { id: string; fullNameNormalized: string; displayName: string; revision: number; createdAt: string; updatedAt: string; scmKind?: 'github' | 'gitlab'; connectionId?: string | null; remoteProjectId?: string | null; pathWithNamespace?: string | null; webUrl?: string | null; cloneUrl?: string | null; storageKey?: string }): AdminRepositoryDto {
-  return { id: repository.id, full_name: repository.scmKind === 'gitlab' ? repository.storageKey ?? repository.fullNameNormalized : repository.fullNameNormalized, display_name: repository.displayName, revision: repository.revision,
+function repositoryDto(repository: {
+  id: string;
+  fullNameNormalized: string;
+  displayName: string;
+  issuesEnabled?: boolean;
+  issuesMaxPerPr?: number;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  scmKind?: 'github' | 'gitlab';
+  connectionId?: string | null;
+  remoteProjectId?: string | null;
+  pathWithNamespace?: string | null;
+  webUrl?: string | null;
+  cloneUrl?: string | null;
+  storageKey?: string;
+}): AdminRepositoryDto {
+  return {
+    id: repository.id,
+    full_name: repository.scmKind === 'gitlab' ? repository.storageKey ?? repository.fullNameNormalized : repository.fullNameNormalized,
+    display_name: repository.displayName,
+    issues_enabled: repository.issuesEnabled ?? DEFAULT_REPOSITORY_ISSUES_ENABLED,
+    issues_max_per_pr: repository.issuesMaxPerPr ?? DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+    revision: repository.revision,
     ...(repository.scmKind ? { scm_kind: repository.scmKind, connection_id: repository.connectionId ?? null, remote_project_id: repository.remoteProjectId ?? null,
       path_with_namespace: repository.pathWithNamespace ?? null, web_url: repository.webUrl ?? null, clone_url: repository.cloneUrl ?? null, storage_key: repository.storageKey } : {}),
-    created_at: repository.createdAt, updated_at: repository.updatedAt };
+    created_at: repository.createdAt, updated_at: repository.updatedAt,
+  };
 }
 
 async function scmConnectionDto(connection: ScmConnection, root: string): Promise<AdminScmConnectionDto> {
@@ -1094,16 +1136,34 @@ export function registerAdminApi(app: FastifyInstance, config: AdminApiConfig, _
   app.post('/api/admin/repositories/:repo/bootstrap', { preHandler: guarded(true) }, withRoute(async request => {
     const body = parseBody(request, repositoryCreateSchema);
     const fullName = repoKey(request);
-    const report = await bootstrapControlPlane({ root: config.root, env: config.bootstrapEnv, repositories: [{ fullName, displayName: body.display_name }] });
+    const report = await bootstrapControlPlane({
+      root: config.root,
+      env: config.bootstrapEnv,
+      repositories: [{
+        fullName,
+        displayName: body.display_name,
+        issuesEnabled: body.issues_enabled,
+        issuesMaxPerPr: body.issues_max_per_pr,
+      }],
+    });
     const result = report.repositories.find(repository => repository.fullNameNormalized === fullName);
     if (!result) throw new AdminApiError('internal_error', 'Bootstrap did not return the requested repository.', 500);
     return { repository: repositoryDto(result), bootstrap_version: report.bootstrapVersion, migration_version: report.migrationVersion,
       repository_result: report.repositoryResults.find(value => value.repository.id === result.id) ?? null };
   }));
   app.patch('/api/admin/repositories/:repo', { preHandler: guarded(true) }, withRoute(async request => {
-    const body = parseBody(request, z.object({ display_name: z.string().max(200), expected_revision: revisionSchema.optional() }).strict());
+    const body = parseBody(request, repositoryPatchSchema);
     const repository = await repositoryFor(await db(), request);
-    return repositoryDto(await updateRepository(await db(), repository.id, { displayName: body.display_name }, { expectedRevision: expectedRevision(request, body) }));
+    return repositoryDto(await updateRepository(
+      await db(),
+      repository.id,
+      {
+        ...(body.display_name !== undefined ? { displayName: body.display_name } : {}),
+        ...(body.issues_enabled !== undefined ? { issuesEnabled: body.issues_enabled } : {}),
+        ...(body.issues_max_per_pr !== undefined ? { issuesMaxPerPr: body.issues_max_per_pr } : {}),
+      },
+      { expectedRevision: expectedRevision(request, body) },
+    ));
   }));
   app.delete('/api/admin/repositories/:repo', { preHandler: guarded(true) }, withRoute(async request => {
     const repository = await repositoryFor(await db(), request);

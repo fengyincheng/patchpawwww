@@ -11,7 +11,19 @@ import { bumpRepository, contentDigest, createId, findMarker, normalizeRepositor
 import { discoverManagedRepositories } from './managed-repositories.ts';
 import { builtinPromptBySlug, publicBuiltinPrompts } from './builtin-prompts.ts';
 import { seedDefaultWorkflowRulesInTransaction } from './workflows.ts';
-import type { BootstrapOptions, BootstrapReport, BootstrapRepositoryInput, PromptAsset, Provider, ProviderModel, Repository, SkillAsset } from './types.ts';
+import { normalizeIssuesEnabled, normalizeIssuesMaxPerPr } from './repositories.ts';
+import {
+  DEFAULT_REPOSITORY_ISSUES_ENABLED,
+  DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR,
+  type BootstrapOptions,
+  type BootstrapReport,
+  type BootstrapRepositoryInput,
+  type PromptAsset,
+  type Provider,
+  type ProviderModel,
+  type Repository,
+  type SkillAsset,
+} from './types.ts';
 
 export const CONTROL_PLANE_BOOTSTRAP_VERSION = 'patchpaw-bootstrap-v1';
 const defaultOperationRoot = fileURLToPath(new URL('../../operation/', import.meta.url));
@@ -51,7 +63,10 @@ async function repositoryInTransaction(transaction: ControlPlaneTransaction, inp
     scmKind: input.scmKind ?? 'github', connectionId: input.connectionId ?? null,
     remoteProjectId: input.remoteProjectId === null || input.remoteProjectId === undefined ? null : String(input.remoteProjectId),
     pathWithNamespace: input.pathWithNamespace ?? null, webUrl: input.webUrl ?? null, cloneUrl: input.cloneUrl ?? null,
-    storageKey: input.storageKey ?? repositoryStorageKey(input), revision: 1, createdAt: now, updatedAt: now,
+    storageKey: input.storageKey ?? repositoryStorageKey(input),
+    issuesEnabled: normalizeIssuesEnabled(input.issuesEnabled, DEFAULT_REPOSITORY_ISSUES_ENABLED),
+    issuesMaxPerPr: normalizeIssuesMaxPerPr(input.issuesMaxPerPr, DEFAULT_REPOSITORY_ISSUES_MAX_PER_PR),
+    revision: 1, createdAt: now, updatedAt: now,
   };
   await transaction.data.insertRepository(repository);
   return { repository, created: true };

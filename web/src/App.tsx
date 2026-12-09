@@ -1309,10 +1309,10 @@ function RepositoryPage({
           repository={current}
           repoKey={repoKey}
           go={go}
-          onUpdated={updated => {
+          onUpdated={(updated, toastMessage) => {
             onRepositoryUpdated(updated);
             setDetails(updated);
-            onToast(t('repositoryNameSaved'));
+            onToast(toastMessage ?? t('repositoryNameSaved'));
           }}
           onToast={onToast}
         />
@@ -1361,7 +1361,7 @@ function RepositoryOverview({
   repository: Repository;
   repoKey: string;
   go: (path: string) => void;
-  onUpdated: (repo: Repository) => void;
+  onUpdated: (repo: Repository, toastMessage?: string) => void;
   onToast: (message: string) => void;
 }) {
   const { t } = useI18n();
@@ -1369,9 +1369,25 @@ function RepositoryOverview({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
 
+  const currentIssuesEnabled = repository.issues_enabled ?? true;
+  const currentIssuesMaxPerPr = repository.issues_max_per_pr ?? 7;
+  const [issuesEnabled, setIssuesEnabled] = useState(currentIssuesEnabled);
+  const [issuesMaxPerPrText, setIssuesMaxPerPrText] = useState(String(currentIssuesMaxPerPr));
+  const [issuesBusy, setIssuesBusy] = useState(false);
+  const [issuesError, setIssuesError] = useState<unknown>();
+
   useEffect(() => {
     setDisplayName(repository.display_name);
   }, [repository.display_name]);
+
+  useEffect(() => {
+    setIssuesEnabled(repository.issues_enabled ?? true);
+    setIssuesMaxPerPrText(String(repository.issues_max_per_pr ?? 7));
+  }, [repository.issues_enabled, repository.issues_max_per_pr]);
+
+  const parsedIssuesMax = Number(issuesMaxPerPrText.trim());
+  const issuesMaxValid = issuesMaxPerPrText.trim().length > 0 && Number.isSafeInteger(parsedIssuesMax) && parsedIssuesMax >= 1 && parsedIssuesMax <= 50;
+  const issuesChanged = issuesEnabled !== currentIssuesEnabled || (issuesMaxValid && parsedIssuesMax !== currentIssuesMaxPerPr);
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
@@ -1383,6 +1399,27 @@ function RepositoryOverview({
       setError(err);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const saveIssueSettings = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!issuesMaxValid) {
+      setIssuesError(new Error(t('issueSettingsMaxPerPrInvalid')));
+      return;
+    }
+    setIssuesBusy(true);
+    setIssuesError(undefined);
+    try {
+      const updated = await adminApi.updateRepository(repository, {
+        issues_enabled: issuesEnabled,
+        issues_max_per_pr: parsedIssuesMax,
+      });
+      onUpdated(updated, t('issueSettingsSaved'));
+    } catch (err) {
+      setIssuesError(err);
+    } finally {
+      setIssuesBusy(false);
     }
   };
 
@@ -1453,6 +1490,58 @@ function RepositoryOverview({
           </dl>
         </section>
       </div>
+
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2>{t('issueSettingsTitle')}</h2>
+            <p>{t('issueSettingsDesc')}</p>
+          </div>
+          <label className="switch-line">
+            <input
+              type="checkbox"
+              checked={issuesEnabled}
+              onChange={event => setIssuesEnabled(event.target.checked)}
+            />
+            <span className="switch" />
+            <span>{issuesEnabled ? t('enabledShort') : t('disabledShort')}</span>
+          </label>
+        </div>
+        <form className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }} onSubmit={saveIssueSettings}>
+          <p className="field-hint">{t('issueSettingsEnabledHint')}</p>
+          <Field
+            label={t('issueSettingsMaxPerPr')}
+            hint={t('issueSettingsMaxPerPrHint')}
+            error={
+              !issuesMaxValid
+                ? t('issueSettingsMaxPerPrInvalid')
+                : issuesError instanceof ApiError && issuesError.field === 'issues_max_per_pr'
+                  ? issuesError.message
+                  : undefined
+            }
+          >
+            <TextInput
+              className="mono"
+              type="number"
+              min={1}
+              max={50}
+              step={1}
+              value={issuesMaxPerPrText}
+              onChange={event => setIssuesMaxPerPrText(event.target.value)}
+            />
+          </Field>
+          {Boolean(issuesError) && !(issuesError instanceof ApiError && issuesError.field === 'issues_max_per_pr') && (
+            <div className="form-error" role="alert">
+              {issuesError instanceof Error ? issuesError.message : t('couldNotSaveIssueSettings')}
+            </div>
+          )}
+          <div>
+            <Button type="submit" variant="primary" icon="save" disabled={issuesBusy || !issuesMaxValid || !issuesChanged}>
+              {issuesBusy ? t('saving') : t('saveChanges')}
+            </Button>
+          </div>
+        </form>
+      </section>
 
       <section className="card">
         <div className="card-head">

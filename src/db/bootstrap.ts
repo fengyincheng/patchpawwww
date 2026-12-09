@@ -1,8 +1,8 @@
 import type { Pool, PoolClient } from 'pg';
 import { getSharedPgPool } from './pool.ts';
 
-export const PG_CONTROL_PLANE_SCHEMA_VERSION = '6';
-export const PG_CONTROL_PLANE_MIGRATION_VERSION = 6;
+export const PG_CONTROL_PLANE_SCHEMA_VERSION = '7';
+export const PG_CONTROL_PLANE_MIGRATION_VERSION = 7;
 export const PG_COMMUNICATION_SCHEMA_VERSION = '2';
 
 const PG_SCHEMA_LOCK_ID = 728249101;
@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS repositories (
   web_url TEXT,
   clone_url TEXT,
   storage_key TEXT NOT NULL DEFAULT '',
+  issues_enabled BOOLEAN NOT NULL DEFAULT true,
+  issues_max_per_pr INTEGER NOT NULL DEFAULT 7 CHECK (issues_max_per_pr >= 1 AND issues_max_per_pr <= 50),
   revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL
@@ -47,6 +49,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS repositories_full_name_lower_uidx ON repositor
 CREATE UNIQUE INDEX IF NOT EXISTS repositories_connection_remote ON repositories(connection_id, remote_project_id)
   WHERE connection_id IS NOT NULL AND remote_project_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS repositories_storage_key ON repositories(storage_key);
+ALTER TABLE repositories ADD COLUMN IF NOT EXISTS issues_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE repositories ADD COLUMN IF NOT EXISTS issues_max_per_pr INTEGER NOT NULL DEFAULT 7;
 
 CREATE TABLE IF NOT EXISTS scm_connections (
   id TEXT PRIMARY KEY,

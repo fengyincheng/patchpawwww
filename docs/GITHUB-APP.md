@@ -24,8 +24,8 @@ Webhook secret 必须和 `PATCHPAW_GITHUB_WEBHOOK_SECRET` 完全一致。PatchPa
 
 从 Metadata Read 开始，再按已启用功能增加权限：
 
-- Pull requests Read 用于读取 PR、diff 和评论上下文；
-- Issues/issue comments Read 用于读取对话，Write 用于发布评论；
+- Pull requests Read and write 用于读取 PR、diff、评论上下文及发布 PR 审查与普通评论；
+- Issues Read and write（可选）用于开启命令或对话中的自动 Issue 创建、打标签、评论和关闭；省略该权限时系统会优雅降级，不会导致 `/review` 或其他任务失败；
 - Contents Read 用于只读审查，Contents Write 只给需要提交或推送的修复路径；
 - Checks/Actions Read 用于读取 CI 状态；
 - 其他权限只在代码实际使用且经过审查后启用。
