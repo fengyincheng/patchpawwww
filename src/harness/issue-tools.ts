@@ -45,8 +45,11 @@ export type IssueToolErrorResult = {
   existing_issue_url?: string;
 };
 
-export function issueToolsHint(maxIssuesPerPr: number): string {
-  return `如果需要查看、评论、更新、关闭或创建仓库 Issue（当前仓库单 PR 上限 ${maxIssuesPerPr} 个），可调用 \`${ISSUE_ACTIVATION_TOOL_NAME}\` 读取 Issue 协作指南并解锁 Issue 工具集；Issue 工具属于软能力，任何权限不足或失败都不应阻塞当前主任务。`;
+export function issueToolsHint(maxIssuesPerPr: number, task?: string): string {
+  if (task === 'review') {
+    return `【Issue 自动建单与追踪】当前仓库已启用 Issue 管理（单 PR 上限 ${maxIssuesPerPr} 个）。在代码审查中，一旦发现明确、可操作的缺陷、安全/稳定性风险或值得追踪的存量问题，请主动调用 \`${ISSUE_ACTIVATION_TOOL_NAME}\` 读取 Issue 协作指南并解锁 Issue 工具集，为这些问题创建或关联 Issue 并打好标签（与本 PR 强相关的问题设 \`link_to_pr: "closes"\` 以在 PR 关闭时自动收口，存量问题设 \`"related"\`），并在最终评审结论中附上已创建或关联的 Issue 链接。Issue 工具属于软能力，任何权限不足、达上限或远端失败都不应阻塞评审，直接在结论中说明即可。`;
+  }
+  return `当前仓库已启用 Issue 管理（单 PR 上限 ${maxIssuesPerPr} 个）。当用户要求或任务中需要查看、评论、更新、关闭或创建仓库 Issue 时，请先调用 \`${ISSUE_ACTIVATION_TOOL_NAME}\` 读取 Issue 协作指南并解锁 Issue 工具集；Issue 工具属于软能力，任何权限不足或失败都不应阻塞当前主任务。`;
 }
 
 function classifyUnexpectedIssueError(error: unknown): IssueToolErrorResult {

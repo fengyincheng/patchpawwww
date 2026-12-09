@@ -504,3 +504,53 @@ test('403 permission errors and rate limits are classified cleanly and auto-clos
   assert.equal(rateLimited.code, 'rate_limited');
   assert.equal(rateLimited.status, 403);
 });
+
+test('updateIssue preserves existing PatchPaw marker when updating body', async () => {
+  const originalBody = formatPatchPawIssueBody({
+    body: 'Initial defect details',
+    prNumber: 42,
+    repo: 'owner/repo',
+    linkMode: 'closes',
+    fingerprint: 'fp-preserve',
+  });
+  const fixture = createGitHubFixture({
+    issues: [{ number: 501, title: 'Original title', body: originalBody, state: 'open' }],
+  });
+  const adapter = new GitHubAdapter(fixture.client, 'patchpaw[bot]');
+
+  const updated = await adapter.issues.updateIssue('owner/repo', 501, {
+    body: 'Refined defect details without marker',
+  });
+  assert.ok(updated.body.includes('Refined defect details without marker'));
+  const marker = parseIssueMarker(updated.body);
+  assert.deepEqual(marker, {
+    prNumber: 42,
+    repo: 'owner/repo',
+    linkMode: 'closes',
+    fingerprint: 'fp-preserve',
+  });
+
+  const linked = await adapter.issues.listLinkedIssues('owner/repo', 42, { linkMode: 'closes', state: 'open' });
+  assert.deepEqual(linked.map(i => i.number), [501]);
+});
+
+test('closeUnmergedPrLinkedIssues uses PR body managed block directly without repo-wide issue scan', async () => {
+  const prBody = upsertPrLinkedIssuesBlock('Author PR description', [601, 602]);
+  const fixture = createGitHubFixture({
+    prBody,
+    issues: [
+      { number: 601, title: 'Open linked issue', body: 'Body 601', state: 'open' },
+      { number: 602, title: 'Already closed linked issue', body: 'Body 602', state: 'closed' },
+    ],
+  });
+
+  const result = await closeUnmergedPrLinkedIssues(fixture.client, 'owner/repo', 42);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.closed, [601]);
+  assert.equal(fixture.issues.find(i => i.number === 601)?.state, 'closed');
+  assert.equal(
+    fixture.calls.filter(c => c.method === 'GET' && c.path === '/repos/owner/repo/issues').length,
+    0,
+    'should not paginate repo-wide issues when PR managed block is present',
+  );
+});

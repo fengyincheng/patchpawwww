@@ -517,12 +517,30 @@ export function createGitHubIssueAdapter(client: Octokit): ScmIssueAdapter {
       try {
         let updatedIssue: ScmIssue | null = null;
         if (hasPatchFields) {
+          let nextBody = input.body;
+          if (nextBody !== undefined && !parseIssueMarker(nextBody)) {
+            try {
+              const { data: existing } = await client.rest.issues.get({
+                owner,
+                repo,
+                issue_number: issueNumber,
+              });
+              const existingMarker = parseIssueMarker((existing as RawGitHubIssue).body);
+              if (existingMarker) {
+                const trimmed = nextBody.trimEnd();
+                const markerLine = buildIssueMarker(existingMarker);
+                nextBody = trimmed ? `${trimmed}\n\n${markerLine}` : markerLine;
+              }
+            } catch {
+              // Best-effort marker preservation; proceed with update if pre-read fails.
+            }
+          }
           const { data } = await client.rest.issues.update({
             owner,
             repo,
             issue_number: issueNumber,
             ...(input.title !== undefined ? { title: input.title } : {}),
-            ...(input.body !== undefined ? { body: input.body } : {}),
+            ...(nextBody !== undefined ? { body: nextBody } : {}),
             ...(input.state !== undefined ? { state: input.state } : {}),
             ...(input.stateReason !== undefined ? { state_reason: input.stateReason } : {}),
             ...(input.labels !== undefined ? { labels: normalizeLabels(input.labels) } : {}),
@@ -625,37 +643,80 @@ export function createGitHubIssueAdapter(client: Octokit): ScmIssueAdapter {
       changeRequestNumber: number,
       options: ScmCloseUnmergedIssuesOptions = {},
     ): Promise<ScmCloseLinkedIssuesResult> {
+      const { owner, repo } = repositoryParts(projectId);
       const closed: number[] = [];
       const errors: ScmCloseLinkedIssuesResult['errors'] = [];
-      let linkedOpen: ScmLinkedIssue[];
+      const targetIssueNumbers: number[] = [];
+
+      // Fast, authoritative path: read the PatchPaw managed `Closes #N` block from the PR body
+      // so high-activity repos never miss linked issues due to repository-wide pagination limits.
+      let usedManagedBlock = false;
       try {
-        linkedOpen = await adapter.listLinkedIssues(projectId, changeRequestNumber, {
-          linkMode: 'closes',
-          state: 'open',
+        const { data: pr } = await client.rest.pulls.get({
+          owner,
+          repo,
+          pull_number: changeRequestNumber,
         });
-      } catch (error) {
-        const classified = classifyGitHubIssueError(error, 'Issues: Read');
-        errors.push({
-          code: classified.code,
-          message: classified.message,
-          status: classified.status,
-          missingPermission: classified.missingPermission,
-        });
-        return { ok: false, closed, errors };
+        const blockIssues = parsePrLinkedIssuesBlock(pr.body);
+        if (blockIssues.length > 0) {
+          usedManagedBlock = true;
+          for (const issueNumber of blockIssues) {
+            try {
+              const issue = await adapter.getIssue(projectId, issueNumber, { includeComments: false });
+              if (issue.state === 'open') {
+                targetIssueNumbers.push(issue.number);
+              }
+            } catch (error) {
+              const classified = classifyGitHubIssueError(error, 'Issues: Read');
+              if (classified.code !== 'not_found') {
+                errors.push({
+                  issueNumber,
+                  code: classified.code,
+                  message: classified.message,
+                  status: classified.status,
+                  missingPermission: classified.missingPermission,
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall back to marker scan if PR body lookup fails.
+      }
+
+      if (!usedManagedBlock) {
+        try {
+          const linkedOpen = await adapter.listLinkedIssues(projectId, changeRequestNumber, {
+            linkMode: 'closes',
+            state: 'open',
+          });
+          for (const issue of linkedOpen) {
+            targetIssueNumbers.push(issue.number);
+          }
+        } catch (error) {
+          const classified = classifyGitHubIssueError(error, 'Issues: Read');
+          errors.push({
+            code: classified.code,
+            message: classified.message,
+            status: classified.status,
+            missingPermission: classified.missingPermission,
+          });
+          return { ok: false, closed, errors };
+        }
       }
 
       const comment = options.comment?.trim()
         || `Closing this issue automatically because source PR #${changeRequestNumber} was closed without being merged.`;
       const reason = options.reason ?? 'not_planned';
 
-      for (const issue of linkedOpen) {
+      for (const issueNumber of normalizeIssueNumbers(targetIssueNumbers)) {
         try {
-          await adapter.closeIssue(projectId, issue.number, { comment, reason });
-          closed.push(issue.number);
+          await adapter.closeIssue(projectId, issueNumber, { comment, reason });
+          closed.push(issueNumber);
         } catch (error) {
           const classified = classifyGitHubIssueError(error, 'Issues: Read and write');
           errors.push({
-            issueNumber: issue.number,
+            issueNumber,
             code: classified.code,
             message: classified.message,
             status: classified.status,

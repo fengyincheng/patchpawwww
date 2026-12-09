@@ -300,7 +300,7 @@ export function createTaskSession(options: TaskOptions) {
   const staticInstructions = options.execution
     ? `${snapshotInstructions(options.execution, options.templateValues, permissionPhase)}${options.approvalMessage ? `\n\n${options.approvalMessage}` : ''}`
     : `${options.prompt}\n${humanHelpSkill}\n${loadOperation('shared')}`;
-  const agentInstructions = `${staticInstructions}\nNative tool output is capped at ${contextPolicy.toolOutputTokens} tokens. Use offset/limit or focused search when truncated; suggested read size ${contextPolicy.suggestedReadLines} lines.${issueController ? `\n${issueToolsHint(issueController.maxIssuesPerPr)}` : ''}`;
+  const agentInstructions = `${staticInstructions}\nNative tool output is capped at ${contextPolicy.toolOutputTokens} tokens. Use offset/limit or focused search when truncated; suggested read size ${contextPolicy.suggestedReadLines} lines.${issueController ? `\n${issueToolsHint(issueController.maxIssuesPerPr, task)}` : ''}`;
   const agentTools = {
     ...taskTools(options, readOnly),
     ...(issueController ? issueController.tools : {}),
@@ -488,10 +488,13 @@ export function createTaskSession(options: TaskOptions) {
           };
         }
         const critical = remaining <= 3;
+        const issueReviewNudge = !critical && task === 'review' && issueController && !issueController.isActivated()
+          ? `若审查已发现值得追踪的明确问题且尚未建单，可先快速调用 \`${ISSUE_ACTIVATION_TOOL_NAME}\` 完成 Issue 创建并打标签，再输出最终评审报告。`
+          : '';
         const customGuidance = renderRuntimePrompt(options, 'runtime-budget', {
           remaining, guidance: critical
             ? '执行预算即将耗尽。停止开始新的大范围调查或工具循环，开始根据现有证据收敛最终答复。'
-            : '执行预算正在接近上限。开始收敛最终答复，不要开始新的大范围调查或工具循环。'
+            : `执行预算正在接近上限。开始收敛最终答复，不要开始新的大范围调查或工具循环。${issueReviewNudge ? ` ${issueReviewNudge}` : ''}`
         }, true);
         const guidance = convergenceInstruction(customGuidance, remaining, critical);
         trace.emit(critical ? 'budget_critical' : 'budget_warning', { task, turn: index, remaining,
