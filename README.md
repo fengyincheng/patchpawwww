@@ -1,394 +1,384 @@
 # PatchPaw
 
-自托管的 GitHub App / GitLab 集成：在 Pull Request 或 Merge Request 评论中与 Agent 对话、请求代码审查、读取 CI、分析冲突，通过 Web 控制台管理仓库、模型、Prompt、Skill、命令和 SCM 连接。
+自托管的 GitHub App / GitLab 代码协作 Agent 平台：由 **SCM 事件调度与可靠收发链路**、**编码 Agent Harness 与分层记忆**、**Web 控制面与 Trace Studio 观测平台** 三部分组成。在 Pull Request / Merge Request 评论中即可触发只读审查、CI 诊断修复、冲突分析与审批写回，同时在单进程 Web 控制台统一治理仓库、模型、Prompt、Skill、Workflow 自动化与全链路执行观测。
 
-[English](README.en.md) · [GitLab 配置](docs/GITLAB.md) · [运维说明](docs/OPERATIONS.md) · [安全边界](docs/SECURITY-MODEL.md) · [贡献指南](CONTRIBUTING.md)
+[部署与使用教程](docs/QUICKSTART.md) · [English](README.en.md) · [Docker 部署](docs/DOCKER.md) · [GitLab 接入](docs/GITLAB.md) · [运维说明](docs/OPERATIONS.md) · [安全边界](docs/SECURITY-MODEL.md) · [贡献指南](CONTRIBUTING.md)
 
-这是早期版本，适合愿意自行部署和维护的用户。原生部署支持 Linux、macOS，生产部署推荐 Linux；原生 Windows 暂不支持。官方 Docker 发行方式运行 Linux container，可用于 Linux Docker、Windows Docker Desktop/WSL2 和 macOS Docker Desktop。Docker 运行的是 Linux PatchPaw，并不让 Windows-only 项目检查变成可用。镜像通过匹配版本的 Git tag 发布到 GHCR，首次公开发布前还没有可拉取的官方版本。
+---
 
-快速导航：[安装准备](#准备清单) · [Docker 快速开始](#docker-快速开始) · [常见命令](#日常使用与常见命令) · [自定义命令](#自定义命令以-explain-为例) · [架构](#架构) · [数据目录](#数据目录结构)
+## 核心组成
 
-## 准备清单
+1. **SCM 事件调度与可靠收发链路**：统一接入 GitHub App 与 GitLab Webhook，完成验签、HTTP 202 落盘、远端身份核验、四级白名单与 11 层自动化护栏；通过 PR 维度读写锁（并发只读 / 独占写回 + 写者防饥饿）与 Outbox 持久化队列保证同 PR 保序与幂等回写。
+2. **编码 Agent Harness 与分层记忆**：任务启动即冻结带 SHA-256 的不可变 `CommandSnapshot`，在隔离的 Git linked worktree 中以受控预算驱动 Mastra Coding Agent，由 Harness 独占 commit、新鲜度校验与非强制推送权限；借助 PostgreSQL + `pgvector` 维护 `repo / pr / user` 三作用域记忆与异步 Outbox 沉淀。
+3. **Web 控制面与 Trace Studio 观测平台**：单进程 Fastify 托管 React 19 SPA 与受 Cookie / 同源保护的管理 API，集中管理多模型 Provider、公共/仓库两级 Prompt 与 Skill、Workflow 规则、分层权限与长期记忆；内置双视图 DAG 三区联动的 Trace Studio，并提供纯本地只读 CLI 实时跟随与原子灾备迁移工具。
 
-- 原生部署需要一台可长期运行的 Linux 主机或 macOS，以及 Node.js **22.22.0+ 的 22.x 版本**、npm、Git。Docker 部署只要求宿主有 Docker Engine/Compose v2。
-- 一个域名或已有域名的子域名，可以配置 DNS 和 HTTPS 反向代理。
-- 一个你有权创建并安装到目标仓库的 GitHub App，下面会逐项引导。
-- 或一个有权访问目标项目的 GitLab Personal/Project Access Token；GitLab.com 和自托管实例均可，配置方法见 [GitLab 配置](docs/GITLAB.md)。
-- 模型 API 凭据：支持 Zhipu/Z.ai、DeepSeek、OpenRouter、Kimi、Qwen。需自行确认模型、端点、费用和数据政策。
-- 目标项目运行检查所需的工具链，例如 Python、编译器或包管理器；PatchPaw 不会自动准备所有项目依赖。
+---
 
-也可用官方 Docker Linux 镜像部署；需要 Docker Engine 和 Docker Compose v2。Docker 安装和升级见[Docker 部署](docs/DOCKER.md)。
+## 系统概览
 
-PatchPaw 不提供域名、服务器或模型额度。它会执行仓库代码和模型生成的命令，**不是安全沙箱**。使用专用非 root 账号；不信任的 PR 应放在隔离主机或虚拟机上执行，不要与其他重要凭据共用环境。
+### 服务与依赖：单进程控制面、子进程隔离与存储拓扑
 
-## Docker 快速开始
+HTTP 入口、管理 API、前端静态托管与常驻调度协程均收敛在单一 Fastify 进程中，不依赖独立前端服务器或外部消息队列；重型 Agent 推理与 Git 操作则通过独立 `detached` 子进程（`scripts/run-pr.ts`）隔离执行，避免单次任务波动拖垮控制面。所有强一致状态统一写入 PostgreSQL（31 张表 + `pgvector`），而共享 Git 裸库、按 run 隔离的工作区与 Trace 产物保存在本地 `PATCHPAW_HOME` 目录。
 
-首次官方镜像发布后，复制 `.env.example` 并配置 `.env`，按需把 GitHub App PEM 放在 `secrets/`，然后选择精确版本：
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    GH["GitHub App<br/>PR 事件 Webhook"]
+    GL["GitLab 实例<br/>MR Note Webhook"]
+    UI["Web 控制台<br/>配置 · 权限 · Trace"]
+
+    Fastify["Fastify 单进程<br/>验签 · 管理 API · SPA"]
+    Wake["本地唤醒通道<br/>Unix Socket · 命名管道"]
+    MemW["MemoryOutboxWorker<br/>异步摘要与向量化"]
+
+    Sched["CommunicationScheduler<br/>Deadline 单循环泵"]
+    Disp["PR 并发派发器<br/>读写锁与队列领取"]
+
+    WRead["只读 Worker 子进程<br/>独立进程并发只读"]
+    WWrite["独占 Worker 子进程<br/>单 PR 串行写回"]
+
+    PG[("PostgreSQL · pgvector<br/>31 张表 · 队列 · 记忆")]
+    Home[("PATCHPAW_HOME<br/>裸库 · Worktree · Trace")]
+
+    GH --> Fastify
+    GL --> Fastify
+    UI --> Fastify
+
+    Fastify --> Wake
+    Fastify --> MemW
+    Fastify --> PG
+    Fastify --> Home
+
+    Wake --> Sched
+    Sched --> Disp
+    Sched --> PG
+
+    Disp --> WRead
+    Disp --> WWrite
+    MemW --> PG
+
+    WRead --> PG
+    WRead --> Home
+    WWrite --> PG
+    WWrite --> Home
+```
+
+双平台 Webhook 入口（`POST /github/webhook` 与 `POST /gitlab/webhook/:connectionId`）落盘后通过 Unix Socket（Windows 下为命名管道）即时唤醒 `CommunicationScheduler`，由派发器拉起短生命周期 PR Worker 进程；同进程常驻的 `MemoryOutboxWorker` 则异步消费 PostgreSQL 中的 `memory_jobs`。PostgreSQL 的 31 张表划分为控制面（17 表）、通信/Outbox/自动化（5 表）、分层记忆（5 表）与访问控制（4 表），与本地 `PATCHPAW_HOME` 形成清晰的元数据与大产物边界。
+
+### 一次 PR 评论 / Webhook 如何执行
+
+所有外部 Webhook 在进入业务逻辑前必须先通过签名校验并持久化落盘，随即返回 HTTP `202`，不把远端 SCM API 的瞬时延迟或抖动耦合到入站响应中。随后调度器将流量分流为两条路径：人工评论走远端身份核验与分层白名单，自动化事件走规则展开与 11 层护栏，最终统一汇入 PR 维度读写锁与持久化 Outbox 发件链路。
+
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    Hook["Webhook 验签入口<br/>HMAC · Standard 验签"]
+    Persist["HTTP 202 落盘<br/>入站评论 · 自动化事件"]
+
+    Verify["远端身份核验<br/>回查 PR · 评论一致性"]
+    Authz["分层白名单判定<br/>blocked · lv0 · lv1 · lv2"]
+
+    Expand["规则展开器<br/>匹配启用的 Workflow"]
+    Guard["11 层自动化护栏<br/>草稿 · 防循环 · 冷却"]
+
+    Lock["PR 维度读写锁<br/>并发读 · 写者防饥饿"]
+    Entry["入口收敛与执行<br/>零重跑恢复 · 任务派发"]
+
+    Outbox["Outbox 持久化队列<br/>Marker 幂等 · 30s 租约"]
+    Final["两阶段状态终结<br/>PR 保序回写与确认"]
+
+    PG[("PG 通信队列<br/>inbound · auto · outbox")]
+    State[("PR 状态与锁<br/>pr-{n}.json · 锁目录")]
+
+    Hook --> Persist
+    Persist -->|"评论"| Verify
+    Persist -->|"事件"| Expand
+    Verify --> Authz
+    Expand --> Guard
+    Authz --> Lock
+    Guard --> Lock
+    Lock --> Entry
+    Entry --> Outbox
+    Outbox --> Final
+    Entry --> State
+    Outbox --> PG
+    Final --> PG
+    Final --> State
+```
+
+GitHub 入口校验 `x-hub-signature-256`（HMAC-SHA256），GitLab 入口支持 Standard Webhooks（`whsec_` + 300s 防重放）与 `x-gitlab-token` 双模式；人工评论经远端回查后按 `仓库级 > 全局级 > 陌生人策略` 解析出 `blocked / lv0 / lv1 / lv2` 权限，而自动化触发器会依次校验 PR 实时状态、草稿/Bot/标签过滤、作者权限、禁 Fork 写回、防自循环（允许 `/conflict` 合并后交接给 `ci_failed`，阻断 `/ci -> /ci` 死循环）、去重键、单 PR 次数上限与冷却窗口。领取执行时，Per-PR 原子目录锁支持多个只读 Worker 并发 fan-out，并在写者排队时通过 `waiter-exclusive` 阻塞新读者防止饥饿；所有回复均先入队 `outbound_delivery`，按 PR 严格保序、持 30s 租约发送，并通过隐藏 `marker` 远端查重防重复刷屏，崩溃恢复阶段严格遵守零模型重跑原则。
+
+### Agent Harness：一次编码任务如何执行与安全收口
+
+Harness 是模型与真实代码库之间的执行护栏。任务启动前，调度层先将本次运行涉及的模型、Prompt、Skill、权限与输出预算冻结为不可变 `CommandSnapshot`（附 `snapshot_sha256` 校验与硬链接落盘，仅记录 `credential_ref` 绝不落明文密钥），确保控制台的后续修改不会中途污染正在运行的任务。
+
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    Snap["不可变快照冻结<br/>SHA-256 · 凭证引用"]
+    Render["指令与相位裁剪<br/>Prompt · Skill · Plan"]
+    Route["多模型传输层<br/>5 大 Provider · 预算"]
+
+    Loop["Mastra Agent 循环<br/>maxSteps 80 · 45 分钟"]
+    ReadOnly["只读与命令拦截<br/>禁 git push · 沙箱开关"]
+    Issue["渐进 Issue 工具<br/>按需激活 · 软能力降级"]
+    Conv["步数收敛控制<br/>剩余 10 · 3 步提醒"]
+
+    Permit["WritebackPermit<br/>禁 Fork · 两次新鲜度"]
+    Settle["Harness 安全收口<br/>Commit · 非强推 · 回读"]
+
+    Art[("快照与 Trace<br/>snapshot · trace · 证据")]
+    MemDB[("PG 会话记忆<br/>pr_threads · messages")]
+    GitRem[("Worktree 与远端<br/>本地提交 · SCM 分支")]
+
+    Snap --> Render
+    Render --> Route
+    Route --> Loop
+
+    Loop --> ReadOnly
+    Loop --> Issue
+    Loop --> Conv
+
+    ReadOnly --> Permit
+    Issue --> Permit
+    Conv --> Permit
+
+    Permit --> Settle
+
+    Snap --> Art
+    Settle --> Art
+    Settle --> MemDB
+    Settle --> GitRem
+```
+
+进入运行期后，Harness 按 `permissionPhase`（`normal / planning / approved_write`）裁剪指令片段，并通过统一 OpenAI-Compatible 传输层路由至 Zhipu、DeepSeek、OpenRouter、Kimi 或 Qwen（按 `OutputBudget` 默认 `60,000` tokens 约束上限，瞬时故障仅在单次 HTTP 层经 `retryProvider` 退避重试最多 3 次，不重放外层工具循环）。在 `maxSteps = 80`、45 分钟预算的 Mastra 工具循环内，只读任务会关闭 Sandbox 并将文件系统锁死为只读，`beforeToolCall` 拦截 `/stop` 与一切 `git push`，Issue 管理通过 `activate_issue_tools` 渐进式按需解锁，剩余 10 步与 3 步时注入收敛指令并在耗尽预算时进入 `final_answer` 兜底。代码写回必须持有私有 Symbol 品牌的 `WritebackPermit`（无条件拒绝 Fork PR 写回），经两次远端新鲜度检查后，由 Harness 执行本地 `commit` 兜底、短期凭证非强制 `git push` 及 SCM API 回读确认。
+
+### 多作用域分层记忆：读写路径与异步沉淀
+
+PatchPaw 将记忆按 `repo`（跨 PR 共享的仓库规范与沉淀事实）、`pr`（按 `generation` 与 `commit_seq` 版本化的单 PR 会话轨迹）和 `user`（用户级偏好）三个作用域分层隔离，并以 `manual > explicit_declaration > auto_extracted` 三级权威防覆盖（低权威写入在数据库行锁 `FOR UPDATE` 下被直接拒绝），确保人工维护的仓库规范始终高于自动提取结果。
+
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    Req["任务入站上下文<br/>repo · pr · actor 作用域"]
+
+    Hybrid["pgvector 混合检索<br/>向量 0.55 · 词 0.30 · 时效"]
+    Hist["PR 历史快照<br/>summaryThroughSeq 后"]
+
+    Env["上下文信封拼装<br/>摘要 · Top-8 长期记忆"]
+    Proj["工具结果三级折叠<br/>跨 run · 滚窗 2 步 · 落库"]
+    Commit["会话原子提交<br/>generation 校验 · 写任务"]
+
+    Worker["MemoryOutboxWorker<br/>SKIP LOCKED · 60s 租约"]
+    Comp["会话摘要压缩<br/>compact_pr_thread"]
+    Expl["显式声明沉淀<br/>仅 lv2 · 仓库规范"]
+    PostM["合并后事实提炼<br/>auto_extracted 沉淀"]
+
+    Threads[("pr_threads & messages<br/>PR 级版本化会话轨迹")]
+    Items[("memory_items<br/>repo · pr · user · 向量")]
+    Jobs[("memory_jobs<br/>异步 Outbox 作业表")]
+
+    Req --> Hybrid
+    Req --> Hist
+    Hybrid --> Env
+    Hist --> Env
+    Env --> Proj
+    Proj --> Commit
+
+    Commit --> Threads
+    Commit --> Jobs
+    Commit --> Worker
+
+    Worker --> Comp
+    Worker --> Expl
+    Worker --> PostM
+
+    Comp --> Threads
+    Expl --> Items
+    PostM --> Items
+    Worker --> Jobs
+```
+
+读路径上，`buildContextEnvelope` 并行拉取 PR 滚动摘要之后的增量消息与跨三作用域的 Top-8 长期记忆：长期记忆默认采用 1536 维 `pgvector` 混合打分（`0.55` 余弦相似度 + `0.30` 关键词交集 + `0.15` 时间衰减 + 权威加权），在未配置或调用 Embedding 失败时自动降级为 `0.65` 关键词 + `0.35` 时效排序。运行期间，`ToolResultProjector` 对超过 4KB 的工具输出实施三级折叠（跨 run 历史全折叠、`prepareStep` 滚窗保留最近 2 步以稳定 Prefix Cache、落库前全量投影），避免大日志撑爆上下文与数据库。写路径仅在 `session.close()` 且完成有效轮次后校验 `generation` 原子提交并同事务写入 `memory_jobs`，由 `MemoryOutboxWorker` 以 `FOR UPDATE SKIP LOCKED` 异步完成长会话摘要压缩、`lv2` 显式声明沉淀与 PR 合并后事实提炼，与主响应链路完全解耦。
+
+### Git 共享裸库、Worktree 隔离与 `/stop` · `/close` 生命周期
+
+每个受管仓库在本地仅维护一份持久共享 bare 对象库（`repos/{repo}.git`），不同 PR 及同一 PR 下的并发只读任务各自检出独立的 detached linked worktree（`workspaces/{run-id}`），避免重复克隆并彻底隔离文件与构建产物。
+
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    RLock["仓级元数据短锁<br/>locks/repos/{repo}.lock"]
+    Fetch["精确拉取与刷新<br/>gc.auto=0 · 强刷 baseRef"]
+    WTAdd["创建独立 Worktree<br/>--detach 精确 headSha"]
+
+    WTRead["并发只读工作区<br/>无仓锁 · 多 Worker 并行"]
+    WTWrite["独占写回工作区<br/>无仓锁 · 单 PR 写与验证"]
+
+    StopW["/stop 协作中断<br/>250ms 轮询 · 广播中止"]
+    Retain["保留现场与基线<br/>paused.json · 恢复校验"]
+
+    CloseG["/close 活跃门禁<br/>CloseJournal · 审计评论"]
+    Purge["边界校验与回收<br/>顺序清理 · Tombstone"]
+
+    Bare[("共享 Bare 仓库<br/>repos/{repo}.git · 永不删")]
+    Ephem[("PR 级可回收资产<br/>worktree · runs · memory")]
+
+    RLock --> Fetch
+    Fetch --> WTAdd
+    Fetch --> Bare
+
+    WTAdd --> WTRead
+    WTAdd --> WTWrite
+
+    WTRead --> StopW
+    WTWrite --> StopW
+    WTWrite --> CloseG
+
+    StopW --> Retain
+    CloseG --> Purge
+
+    Retain --> Ephem
+    Purge --> Ephem
+```
+
+仓库级锁 `withRepoLock` 刻意存放在 `locks/repos/` 下，仅在 `ensureRepo`、`fetchPRState`（禁用 `gc.auto=0`、精确拉取 `headSha` 并强制刷新目标分支 tip）以及 worktree 创建/移除等短元数据操作期间持有，漫长的模型推理与测试全程无仓锁并发执行。遇到 `/stop` 时，Worker 通过 250ms 轮询与 PR 级 `active_stop` 广播实现软中断，将现场与新鲜度基线保留至 `pr-{n}.json.paused.json`，恢复前强制校验远端 head/base、本地 HEAD 与 Git 对象完整性，任一漂移即标记 `stale` 拒绝盲目复用。执行 `/close` 时，若仍有活跃 Worker 会确定性拒绝；通过门禁后先写入 `CloseJournal` 并发布 `close_start` 审计评论，再经 `isDisposableViewspace` 路径白名单校验，按固定顺序可断点续跑地回收审批计划、linked worktree、PR 记忆、run 目录、快照与收件箱并写入 `closed_through_comment_id` 高水位 tombstone——全程不关闭远端 PR，也绝不触碰共享 bare 仓库及其他 PR。
+
+### Agent Trace 观测全链路与 Web 控制面
+
+PatchPaw 的可观测性与管理控制面共享同一套零外部 SCM 调用的本地只读管线。Harness 运行期将每次阶段切换、模型思考、工具调用、验证证据与发布结果经脱敏与有界截断后原子写入本地 `runs/{runId}/`，供 Web 端 Trace Studio 与宿主机 CLI 实时消费；控制面与运维工具则围绕 PostgreSQL 与本地归档提供乐观并发治理与原子灾备能力。
+
+```mermaid
+%%{init: {'theme': 'default'}}%%
+flowchart TD
+    Emit["Harness 观测写盘<br/>原子写 · bounded 4000"]
+    WebUI["Web 管理控制台<br/>Workflow · 记忆 · 权限"]
+    OpsCLI["运维与迁移 CLI<br/>迁移 · 备份 · 资产收敛"]
+
+    Redact["四处统一脱敏<br/>密钥集 · 正则 Redact"]
+    Auth["单进程鉴权边界<br/>HttpOnly Cookie · 同源"]
+    Cutover["Cutover 灾备引擎<br/>独占锁 · SHA-256 校验"]
+
+    Pipe["增量读与归一化<br/>UTF-8 安全 · 16 类事件"]
+    Asset["资产治理与解析<br/>乐观锁 · 生效快照"]
+
+    Proj["TraceProjection<br/>双视图 DAG · 超 8 轮折叠"]
+    Studio["Trace Studio · CLI<br/>三区联动 · 250ms 跟随"]
+
+    Runs[("Runs FS<br/>trace · manifest · snapshot")]
+    PG[("PostgreSQL<br/>控制面 · 队列 · 记忆")]
+    Backup[("Backup 归档库<br/>pg_dump · 校验清单")]
+
+    Emit --> Redact
+    Redact --> Pipe
+    Pipe --> Proj
+    Proj --> Studio
+    Studio --> Runs
+
+    WebUI --> Auth
+    Auth --> Asset
+    Auth --> Proj
+    Asset --> PG
+
+    OpsCLI --> Cutover
+    Cutover --> Runs
+    Cutover --> PG
+    Cutover --> Backup
+```
+
+观测链路上，`Trace.emit` 与 `Trace.save` 以 `bounded(4000)` 防止大 payload 撑爆日志并经临时文件 `rename` 原子落盘，写盘、归一化、投影与 CLI 渲染四处复用统一 `Redaction` 脱敏引擎；`TraceReader` 基于字节偏移与 `StringDecoder('utf8')` 安全增量读取半行，`normalizeObservableEvent` 将其规整为 16 类 `ObservableKind`，再由 `TraceProjection` 投影为支持 `sequence` / `ancestry` 双视图切换且超过 8 轮自动折叠中间层的 DAG，驱动 Trace Studio 的「执行图 / 时间线 / 检视器」三区联动（运行中 2500ms 静默轮询）以及 CLI `agent:open` 的 250ms 纯本地轮询（`Ctrl+C` 安全脱离不停止任务）。控制面采用 `HttpOnly; SameSite=Strict` Cookie 与写接口严格同源校验，所有资产编辑均受 `expected_revision` 乐观锁保护，内置 `WorkflowStudio`、`RepoMemory` 与 `RepoPermissions` 专页；运维侧提供基于独占锁与 `Cutover Journal` 的 SQLite 到 PostgreSQL 原子切流、全量 SHA-256 校验的 `pg_dump` / `pg_restore` 备份恢复，以及尊重操作员覆写与删除主权的 `migrate:builtin-assets` 幂等升级。
+
+---
+
+## 核心设计速览
+
+### 六大任务流差异
+
+除 `conversation` 强制只读外，其余任务流的读写与审批边界均由 `CommandSnapshot` 的 `permission`（`read_only` / `read_write` / `read_write_approval`）与 `permissionPhase`（`normal` / `planning` / `approved_write`）共同决定：
+
+| 任务流 | 权限与审批边界 | 特有机制与收口行为 |
+| --- | --- | --- |
+| `conversation` | 强制 `read_only`（无 Sandbox） | 必须调用 `reply_to_pr`（冲突讨论可提交提案）结束；绝不修改代码或写回 |
+| `review` | 默认 `read_only`；配 `read_write_approval` 时走审批计划 | 配备目标分支只读工具与 `git_diff`；剩余 10 步引导按需通过 Issue 工具建单 |
+| `ci` | `read_only` 仅诊断；`read_write` / `approved_write` 多轮修复 | 唯一带远端 CI 轮询闭环（需连续两次一致终态）；最多 3 轮修复-推送-重测，空改动视为未解决并阻塞 |
+| `conflict` + `/approval` | `read_write_approval` 下先只读出方案，人工 `/approval` 后写回 | 预执行本地 `git merge --no-commit --no-ff` 暴露冲突；未完成时保留现场与 `workspace-evidence.json` |
+| `repair` | `planning` 出计划；`read_write` / `approved_write` 单轮执行 | 面向无远端 CI 信号的通用单轮修复，按实际变更决定是否写回 |
+| `custom` | 完全按命令快照权限（支持三种权限模式） | 零内置输出协议，完全由 Prompt / Skill 编排；空改动轮次视为正常交付回答 |
+
+### 分层权限白名单与多模型适配
+
+- **四级权限矩阵（`仓库级 > 全局级 > 陌生人策略`）**：`blocked`（或未开启陌生人放行）全部拒绝；`lv0` 仅允许 `@bot` 普通对话与 `read_only` 命令；`lv1` 允许对话与全部命令，禁止控制类动作（`/approval`、`/stop`、`/close`）；`lv2` 全权放行，且 `/approval` 强制校验已验签 webhook 来源、非 bot 身份以及评论晚于当前方案发布时间。GitLab 侧同时要求远端成员权限 `>= Developer (30)`。
+- **五大 Provider 与输出预算**：统一基于 OpenAI-Compatible 传输层适配 **Zhipu / Z.ai**（`reasoning_effort` 7 档映射 `thinking`）、**DeepSeek**（`reasoning_effort` + 布尔 `thinking`）、**OpenRouter**（`reasoning_effort` + Referer/Title 头）、**Kimi**（布尔 `thinking`）与 **Qwen**（`enable_thinking` + `thinking_budget` + `reasoning_effort`）。`OutputBudget` 默认 `60,000` tokens 并与模型能力上限取较小值，冻结于快照并在单跳 HTTP 层完成脱敏与退避重试。
+
+---
+
+## PR 交互速览
+
+在 PR / MR 的普通评论区（Conversation）以 `@<你的App或Bot名称>` 开头即可触发，完整参数、自动化配置与自定义命令示例见 [部署与使用教程](docs/QUICKSTART.md#日常使用与常见命令)：
+
+| 评论示例 | 行为说明 |
+| --- | --- |
+| `@my-patchpaw 解释一下这次改动` | 普通只读对话，结合当前 PR 改动与分层记忆回答 |
+| `@my-patchpaw /review` | 只读代码审查并发布审查意见，不修改代码 |
+| `@my-patchpaw /CI` | 读取当前提交的 CI 状态与失败日志，进入诊断或修复闭环 |
+| `@my-patchpaw /conflict` | 分析 PR 与目标分支冲突并输出方案（默认不直接写入） |
+| `@my-patchpaw /approval` | 批准当前有效的冲突或写入方案后执行写回（别名 `/approve`） |
+| `@my-patchpaw /stop` | 协作停止当前运行中的任务并保留工作区现场与基线 |
+| `@my-patchpaw /close` | 机械回收本 PR 的本地会话、工作区、记忆与运行记录（不关闭远端 PR） |
+
+---
+
+## 快速开始
+
+推荐使用 Docker Compose 部署（自动编排 `pgvector/pgvector:pg16` 与 PatchPaw 服务）：
 
 ```sh
 cp .env.example .env
 mkdir -p secrets
-# 在 .env 中设置 PATCHPAW_IMAGE=ghcr.io/fengyincheng/patchpaw:vX.Y.Z
-docker compose pull
+# 编辑 .env（配置 PATCHPAW_PUBLIC_ORIGIN、模型凭据与 GitHub/GitLab 参数，按需放入 PEM）
 docker compose run --rm patchpaw npm run generate:admin-token
-# 把生成的 token 安全写入 .env，再初始化控制面和服务
+# 将生成的 token 写入 .env 的 PATCHPAW_ADMIN_TOKEN 后初始化目标仓库
 docker compose run --rm patchpaw npm run bootstrap:control-plane -- owner/repository
 docker compose up -d
 ```
 
-GitLab-only 安装可省略 GitHub PEM。完整步骤、工具链扩展、备份、升级和 native 迁移准备见[Docker 部署指南](docs/DOCKER.md)。
+- 完整分步教程（GitHub App 注册、原生 Node.js 部署、HTTPS 反向代理、控制台模型绑定与自定义命令）：见 **[部署与使用教程](docs/QUICKSTART.md)**。
+- 容器细节、镜像版本固定、工具链扩展与数据备份：见 **[Docker 部署指南](docs/DOCKER.md)**。
+- GitLab.com / 自托管实例接入或与 GitHub App 共存：见 **[GitLab 从零接入教程](docs/GITLAB.md)**。
 
-## 1. 确定公开地址
+---
 
-假设使用 `https://patchpaw.example.com`：
+## 技术栈
 
-| 用途 | 地址 |
+| 层面 | 技术选型 |
 | --- | --- |
-| 浏览器控制台 | `https://patchpaw.example.com/` |
-| GitHub App Webhook | `https://patchpaw.example.com/github/webhook` |
-| GitLab Webhook | `https://patchpaw.example.com/gitlab/webhook/<connection-id>` |
-| 公开部署信息 | `https://patchpaw.example.com/api/setup` |
-| 健康检查 | `https://patchpaw.example.com/health` |
+| 服务端与运行时 | TypeScript、Node.js 22（>= 22.22.0）、Fastify 5 |
+| Agent Harness | Mastra (`@mastra/core`)、OpenAI Compatible SDK (`@ai-sdk/openai-compatible`)、Zod |
+| 存储与检索 | PostgreSQL 16 + `pgvector`、Drizzle ORM |
+| 前端控制台与观测 | React 19、Vite 7（内置 Trace Studio / Workflow Studio） |
+| 代码托管集成 | Octokit (`@octokit/auth-app`, `@octokit/rest`)、GitLab REST / Standard Webhooks |
+| 部署与运维 | Docker Compose v2、Git linked worktree、`pg_dump` / `pg_restore` |
 
-**前端、API 和 Webhook 共用同一个域名和后端进程。** 不需要另一个前端域名或独立前端服务。`PATCHPAW_PUBLIC_ORIGIN` 填 `https://patchpaw.example.com`，不要加子路径或 `/github/webhook`。这个变量声明公开地址，不会自动配置 DNS、证书或监听端口。
+---
 
-## 2. 创建并安装 GitHub App
+## 文档索引
 
-> **使用 GitLab？** PatchPaw 已支持 **GitLab.com** 和 **GitLab Self-Managed**。如果你只接 GitLab，不需要注册 GitHub App，直接跳到 [GitLab 从零接入教程](docs/GITLAB.md)。教程会从 Bot/Service Account、PAT、Project ID、Webhook 一直带到第一条 MR 评论和读写命令。GitHub 与 GitLab 也可以在同一 PatchPaw 实例中共存。
-
-在个人或组织的 **Settings → Developer settings → GitHub Apps → New GitHub App** 创建。个人账号可从 [GitHub App 设置](https://github.com/settings/apps) 进入。
-
-### 基本信息
-
-| GitHub 表单项 | 怎么填 |
+| 文档 | 内容说明 |
 | --- | --- |
-| GitHub App name | 全 GitHub 唯一的名字，例如 `my-team-patchpaw` |
-| Homepage URL | 你的公开地址，例如 `https://patchpaw.example.com` |
-| Callback URL、Setup URL | 留空；控制台不使用 GitHub OAuth 登录 |
-| Request user authorization (OAuth) during installation | 不勾选 |
-| Enable Device Flow | 不勾选 |
-| Webhook → Active | 勾选 |
-| Webhook URL | `https://patchpaw.example.com/github/webhook` |
-| Webhook secret | 自己生成的随机 secret，稍后原样写入 `.env` |
-| SSL verification | 保持启用 |
-
-生成 Webhook secret，单独保存，不要与管理员 token 共用：
-
-```sh
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-```
-
-### Repository permissions
-
-以下权限覆盖审查、PR 评论和 CI 读取。需要推送修复时再开启对应写权限：
-
-| 权限 | 设置 | 用途 |
-| --- | --- | --- |
-| Metadata | Read-only（自动提供） | 仓库基础信息 |
-| Contents | Read-only；需要修复推送时改为 Read and write | 拉取代码、推送修复 |
-| Pull requests | Read and write | 读取 PR、发布审查及 PR 评论 |
-| Commit statuses | Read-only | 读取提交状态 |
-| Checks | Read-only | 读取检查结果 |
-| Actions | Read-only | 读取 workflow、job 和失败日志 |
-| Workflows | 默认 No access；需要修改 `.github/workflows/*` 时开启 Read and write | 推送 workflow 文件改动 |
-| Issues | 可选：Read and write（不需要自动管理 Issue 时保持 No access） | 在命令和对话中读取、创建、打标签、评论和关闭 GitHub Issue |
-
-其他权限保持 No access，包括 Organization permissions、Account permissions、Administration。处理 PR 普通评论只需 Pull requests 写权限，**不需要另开 Issues 权限**。仅当你希望 PatchPaw 在命令或对话中自动创建、打标签、关联并关闭 GitHub Issue 时，才需开启可选的 `Issues: Read and write`；若省略该权限，系统会优雅降级，不会导致 `/review` 或其他主任务失败。可以在控制台仓库概览页开关 Issue 工具并设置每个 PR 的创建上限（默认 7）。App 的写权限与控制台命令的读写权限是两个层次：拥有推送权限不等于每个命令都会推送。
-
-### Subscribe to events
-
-勾选 **Pull request** 和 **Issue comment**。后者包括 PR 的 Conversation 页普通评论，不是行内审查评论；不要用 Pull request review comment 代替。当前不需要手动订阅 Push、Check run 或 Workflow run，CI 信息在执行时读取。
-
-**Where can this GitHub App be installed?** 自用选 Only on this account；要安装到其他账号或组织才选 Any account。创建后：
-
-1. 记录 **App ID**，不是 Client ID 或 Installation ID。
-2. 从 App 页面地址 `https://github.com/apps/<slug>` 确认 slug，例如 `my-team-patchpaw`。
-3. 在 **Private keys → Generate a private key** 下载 PEM，稍后上传服务器。
-4. 左侧 **Install App → Install**，选择账号/组织，再选 **Only select repositories**，只授权目标仓库。只创建 App 不安装，无法访问仓库。
-5. 以后增加权限，安装所属账号还需批准新权限。
-
-服务尚未启动时，首次 ping 失败是正常的，部署后再检查投递。参考：[GitHub 注册指南](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)、[权限指南](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)、[PR 评论接口权限](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)。
-
-## 3. 安装并填写配置
-
-如果只使用 GitLab，可跳过 GitHub App 注册部分，直接按 [GitLab 配置](docs/GITLAB.md) 设置 `PATCHPAW_GITLAB_CONNECTIONS`；GitHub 与 GitLab 也可以在同一进程中共存。
-
-在运行服务的专用账号下执行：
-
-```sh
-git clone https://github.com/fengyincheng/patchpawwww.git
-cd patchpawwww
-npm ci
-cp .env.example .env
-chmod 600 .env
-mkdir -p secrets
-chmod 700 secrets
-npm run generate:admin-token
-```
-
-将最后一条命令生成的 token 存入密码管理器，并填到 `.env` 的 `PATCHPAW_ADMIN_TOKEN`。把下载的 PEM 上传为 `secrets/github-app.private-key.pem`，执行：
-
-```sh
-chmod 600 secrets/github-app.private-key.pem
-```
-
-编辑 `.env`，替换所有占位值：
-
-```dotenv
-PATCHPAW_GITHUB_APP_ID=123456
-PATCHPAW_GITHUB_APP_SLUG=my-team-patchpaw
-PATCHPAW_GITHUB_WEBHOOK_SECRET=replace-with-your-webhook-secret
-PATCHPAW_GITHUB_PRIVATE_KEY_PATH=./secrets/github-app.private-key.pem
-PATCHPAW_PUBLIC_ORIGIN=https://patchpaw.example.com
-PATCHPAW_PORT=3000
-PATCHPAW_GITHUB_TEST_REPO=owner/repository
-PATCHPAW_ADMIN_TOKEN=replace-with-your-generated-admin-token
-PATCHPAW_HOME=
-```
-
-管理员 token 必须填写；保留空的 `PATCHPAW_ADMIN_TOKEN=` 会导致配置校验失败。`.env` 文件和 secrets 目录虽然已被 Git 忽略，也不要把它们上传到 issue 或日志。`.env.example` 是公开模板，不要在其中填写真实凭据。
-
-`PATCHPAW_GITHUB_TEST_REPO` 当前仍为必填，用于被动 PR 事件快照；**它不会自动把仓库加入控制台**，下一步需要显式初始化。`PATCHPAW_HOME` 留空使用运行账号的 `~/.patchpaw`，包含数据库、仓库缓存、工作区、执行记录和服务端凭据，不是临时缓存。换账号或服务管理器时保持数据目录一致。
-
-若使用 Zhipu/Z.ai，在 `.env` 填好 `ZAI_API_KEY`、`ZAI_BASE_URL`、`ZAI_MODEL`；使用其他提供方可先留空，随后在控制台配置并重新绑定模型。完整说明见 [.env.example](.env.example)。
-
-## 4. 初始化仓库并启动
-
-```sh
-# 替换为 App 已安装的真实仓库，多个仓库用空格分隔
-npm run bootstrap:control-plane -- owner/repository
-npm run check
-npm run build
-npm start
-```
-
-初始化会写本地数据库，创建默认 Prompt、Skill、`/review`、`/CI`、`/conflict` 和普通对话配置。默认绑定是 Zhipu 模型；初始化成功不表示模型凭据已可用。**默认 /CI、/conflict 配置具有读写权限**，请在首次使用前检查或禁用不需要的命令。
-
-服务只监听 `127.0.0.1:3000`（端口由配置决定）。在另一个终端执行 `curl http://127.0.0.1:3000/health` 确认响应。长期运行请使用 systemd 或已有进程管理器，以同一账号、同一份配置和数据目录启动；普通前台进程会随终端关闭而退出。修改 `.env` 后重启。
-
-开发/发布验证还应运行 `npm test`。测试使用本地夹具，不需要真实 GitHub 或模型凭据。
-
-## 5. 配置 HTTPS 反向代理
-
-在 DNS 提供商处把子域名指向部署主机，用反向代理把此域名的**全部路径**转发到 `127.0.0.1:3000`。证书申请、续期和公网入口由你维护。
-
-已有 Nginx 和有效证书时，核心配置示例：
-
-```nginx
-server {
-    listen 443 ssl;
-    server_name patchpaw.example.com;
-    ssl_certificate /path/to/fullchain.pem;
-    ssl_certificate_key /path/to/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    }
-}
-```
-
-替换证书路径；此示例不会自动申请证书。不要缓存 `/api/*`，不要给 `/github/webhook` 加浏览器登录挑战或改写请求体。无需公网开放 3000 端口，只开放 HTTPS 入口即可。
-
-## 6. 登录并绑定模型
-
-1. 打开公开域名，确认登录页显示的公开地址和 Webhook URL 正确，没有 origin mismatch。
-2. 输入第 3 步生成的管理员 token；不是 GitHub 密码或 Webhook secret。
-3. 在 Models 页面配置 Provider 地址、凭据和模型标识，确认启用。选择具有所需工具调用能力的模型。
-4. 在目标仓库的 Commands 和普通对话配置中选择实际可用的模型并保存。**添加 Provider 不会自动替换默认的 Zhipu 绑定。**
-5. 检查命令启用状态、Prompt/Skill 绑定和读写权限；先尝试普通对话或 `/review`，再使用修复流程。
-
-浏览器通过 HttpOnly cookie 保持会话，前端构建不包含管理员 token。忘记 token 时重新生成、修改配置并重启，旧会话失效，没有找回接口。模型密钥只显示是否配置，不回显原值。
-
-## 7. 验证第一条 PR 评论
-
-在 GitHub App 的 **Advanced → Recent Deliveries** 检查投递，修正失败原因后可 Redeliver。`ping` 成功仅表示入口可达，不代表模型可用。
-
-用仓库 owner/member/collaborator 身份，在已安装仓库的 PR **Conversation** 页发表新评论，替换成自己的 App slug：
-
-```text
-@my-team-patchpaw /review
-```
-
-也可以普通对话：
-
-```text
-@my-team-patchpaw 请解释这个 PR 的主要改动
-```
-
-不要把固定的 `@patchpaw` 当作自己的 App 名称。普通 Issue、行内审查评论、编辑旧评论都不会按此流程触发；仅打开或更新 PR 不会自动启动模型任务。
-
-Webhook 返回 `202 verification_pending` 表示已入队，还需确认机器人实际回复。修复命令可能提交和推送，受 App 权限、命令配置、分支保护约束，不要为首次验证关闭分支保护。
-
-## 日常使用与常见命令
-**我们支持用户为不同的读写权限，任务复杂度分别配置不同供应厂商的模型。简单的对话问答和任务这里推荐open router的openrouter/free模型或者glm的4.7 flash。后者会有更多的上游繁忙问题。前者响应速度很快，但是每次路由到什么不知名模型你别管——如果执行复杂任务，一个任务会出现路由到多个不同的free模型，并且有概率存在上游繁忙导致任务失败的情况，谨慎考虑。**
-以下示例中的 `@my-team-patchpaw` 都要替换为你的 App slug。每次在 PR 的 Conversation 页新发一条评论，一条评论只执行一个命令，命令紧跟在行首的机器人 mention 后面；不要放在引用或代码块中。
-
-| 评论示例 | 行为 |
-| --- | --- |
-| `@my-team-patchpaw 解释一下这次改动` | 普通对话，使用该仓库的对话配置 |
-| `@my-team-patchpaw /review` | 审查当前 PR，发布审查结果；不自动修复代码 |
-| `@my-team-patchpaw /CI` | 读取当前提交的 CI 结果和失败日志，进入 CI 修复流程；可能提交、推送 |
-| `@my-team-patchpaw /conflict` | 分析 PR 与目标分支的冲突，形成供讨论的方案；修复需要后续明确批准 |
-| `@my-team-patchpaw /approval` | 批准当前有效的冲突方案；先阅读机器人发布的方案再执行，`/approve` 是别名 |
-| `@my-team-patchpaw /stop` | 请求停止当前任务，保留执行记录及适用的暂停现场 |
-| `@my-team-patchpaw /close` | 清理本 PR 的本地会话和相关工作数据，不关闭 GitHub PR |
-
-`/review`、`/CI`、`/conflict` 是初始化创建的仓库命令，可以在控制台管理；`/stop`、`/close`、`/approval` 是系统控制命令。命令匹配不区分大小写。未知、禁用或同一评论中歧义的多个命令会按普通对话处理，不会因此授权修复。`/repair` 不是默认创建的命令；需要时可在控制台创建并选择 repair 执行类型。
-
-### 本地 Agent Run 观察
-
-在运行 PatchPaw 的同一台机器上，可以只读观察本地 Agent Run；这些命令不会查询远端，也不会控制或停止 Agent：
-
-```bash
-npm run agent:open -- owner/repo 132
-npm run agent:open -- --run <run-id> --replay 20
-npm run agent:status -- owner/repo 132
-npm run agent:runs -- --failed --limit 50
-```
-
-`agent:open` 默认回放最近 50 条事件并继续跟随；可使用 `--all`、`--replay N`、`--compact`、`--verbose`、`--json` 和 `--wait`。`--wait` 只能用于 repo/PR 入口：当前有 active run 时立即 attach，只有历史 terminal run 时等待下一条 exact matching run。按 `Ctrl+C` 只会让观察器脱离，Agent 仍会继续运行。
-
-### 停止与清理是两件事
-
-中途想停时发送：
-
-```text
-@my-team-patchpaw /stop
-```
-
-系统通过取消信号和任务检查点停止可中断的工作，并报告已观察到的进展。它不是回滚按钮，也不保证瞬时停止；已经发出的评论、已完成的推送不会撤销，正在进行的外部发布可能先完成。以机器人最终报告和 GitHub 远端状态为准。受支持的任务可保留暂停工作区，后续是否复用还需通过远端版本等检查，不能承诺任意任务都能原样续跑。
-
-这条 PR 的工作结束后，发送：
-
-```text
-@my-team-patchpaw /close
-```
-
-它清理本地会话记忆、关联 run 记录、工作区、方案、快照和评论收件文件；共享 Git 仓库和其他 PR 不受影响，也不会删除 GitHub 上的评论、提交或关闭 PR。仓库在控制台的模型/命令配置仍保留。系统会留下必要的关闭状态和投递记录，以防旧评论重放。以后再次 mention，会建立新的本地会话。
-
-若任务仍在运行，`/close` 会拒绝执行：先 `/stop`，等待停止确认，再单独发送 `/close`。清理失败会记录进度，再次 `/close` 会重试清理；已删除的资源不会重建。不要根据“已收到请求”就判断清理完成。
-
-## 自定义命令：以 /explain 为例
-
-
-可以给每个仓库配置自己的命令，例如解释改动、检查文档或按团队规则整理发布说明。不同命令可以选择不同模型和 Prompt，不需要改服务端代码。
-
-1. 在控制台选择目标仓库，进入 **Prompts**，创建并启用一个仓库 Prompt，例如 `explain-changes`，内容如下。
-2. 进入 **Commands → 新建命令**，命令名填 `explain`（不带斜杠），显示名可填“解释改动”。
-3. 执行类型选择 **custom / 自定义命令**，权限选择 **read_only / 只读**，选择可用模型并启用命令。
-4. 在 Prompt 列表中绑定刚才的 Prompt，绑定类型选 **main** 并启用。按需添加 common（公共要求）、auxiliary（辅助要求）或 Skill，并调整顺序。
-5. 保存后点 **预览生效配置**，确认模型、权限和实际 Prompt/Skill 内容。预览读取已保存配置，不会执行模型任务；有未保存修改时先保存。
-6. 在 PR 中发表 `@my-team-patchpaw /explain`。
-
-示例 Prompt：
-
-```text
-请阅读当前 PR 的改动，用中文向新同事解释：
-1. 改动解决了什么问题；
-2. 关键文件之间如何配合；
-3. 可能影响哪些调用方，还缺哪些验证。
-引用实际文件路径；没有证据时明确说不确定。
-不要修改文件或提交代码。
-```
-
-命令名为 1–32 个字符，小写字母开头，仅含小写字母、数字、连字符；不要占用 `stop`、`close`、`approval`、`approve`、`confict` 等保留名称。启用的命令至少要有一个启用的 main Prompt。公共资产需要先成为该仓库可绑定的资产；仅创建 Prompt/Skill 不会自动使其参与命令。
-
-**custom 只使用你选定的 Prompt/Skill，不会继承 Review、CI 或 Conflict 的内置指令。** 对 GitLab 命令，切成 read_write 后 Agent 可以修改 workspace，也允许在 workspace 内自行 commit；如果 Agent 已完整 commit，Harness 不会重复提交，如果仍有未提交修改，Harness 会自动收口为 commit。Agent 不能自行 push；非强制 push、远端 MR head 确认和最终 Note 发布由 Harness 负责。read_write 仍不等于自动获得 CI 修复流程；需要其他内置流程时选择相应执行类型。权限要在配置中设置，不能只靠 Prompt 里写“只读”。普通对话有独立配置，修改某个命令不会同时更改普通对话。
-
-运行时会固定本次生效配置快照；编辑控制台不会把已启动任务的指令中途替换。恢复旧执行时可能沿用其原始快照。
-
-## 架构
-
-```text
-GitHub PR 评论 / Webhook
-         │ 签名校验、持久化收件
-         ▼
-通信调度器 ──► PR worker ──► Harness / 模型 / 工具
-         ▲          │                │
-         │          │                └─ Git worktree、检查、证据
-         │          └─ 固定配置快照、PR 状态与记忆
-         └──── 持久化发件队列 ──► GitHub 评论 / 审查结果
-
-Web 控制台 ──► 管理 API ──► 仓库、模型、Prompt、Skill、命令配置
-```
-
-源码按职责组织，部署源码与运行数据分开：
-
-```text
-patchpawwww/
-├── src/
-│   ├── index.ts            # 服务启动
-│   ├── server/             # Webhook、管理 API、会话认证、前端静态资源
-│   ├── github/             # GitHub App 客户端、PR/CI 读取与审查发布
-│   ├── control-plane/      # 仓库、模型、Prompt、Skill、命令与配置快照
-│   ├── runner/             # PR 生命周期、调度、暂停、关闭、可靠投递
-│   ├── harness/            # 模型执行、工具、预算、记忆和 trace
-│   ├── tasks/              # conversation、custom、review、repair、CI、conflict
-│   ├── workspace/          # 共享 Git 对象库、worktree、Git 操作
-│   ├── platform/           # 文件锁、进程和 shell
-│   └── migration/          # 数据迁移、备份与恢复
-├── web/                    # React 控制台
-├── operation/              # 内置 Prompt 源文件
-├── skills/                 # 内置 Skill 资产
-├── scripts/                # 初始化与运维入口
-└── test/                   # 测试与本地夹具
-```
-
-### 一份仓库，多个 PR
-
-每个 GitHub 仓库只有一份持久 bare Git 对象库；各 PR 的执行使用独立 Git worktree，共享对象，不为每个 PR 重新完整克隆。PR 状态、会话记忆和任务现场按 PR/执行区分。共享仓库锁只覆盖 fetch、worktree 创建/移除等元数据操作，不贯穿模型执行，因此不同 PR 可以并行工作；实际并发仍受主机资源和 API 配额限制。
-
-### 每次执行刷新代码基线
-
-每次进入工作区阶段，系统先读取 GitHub PR 状态，再 fetch **当前 PR head 提交和目标分支的最新 tip**，之后才决定新建还是复用暂停工作区。目标分支是 `main` 就刷新 `main`，是其他分支就刷新该分支，不靠旧克隆中的默认分支判断代码。
-
-执行记录保留本次使用的提交 SHA；新的工作区基于确定的 PR head，不会擅自把最新 main 合并进 PR。运行途中远端仍可能改变，发布和恢复流程有相应的新鲜度检查，发现相关基线变化时需要重新处理，而不是承诺代码永远与远端实时同步。这里更新的是**目标仓库的 Git 数据**，不是自动升级 PatchPaw 服务本身。
-
-## 数据目录结构
-
-默认 `~/.patchpaw/`，可用 `PATCHPAW_HOME` 指定。控制面配置、持久化收发件、PR/REPO 记忆均存储在 PostgreSQL（需配置 `DATABASE_URL` 并启用 `pgvector`；若从旧版 SQLite 升级，可执行 `npm run migrate-runtime -- --sqlite-to-pg`）。本地目录主要保存状态、Git 仓库缓存、工作区和运行产物（部分目录按需创建）：
-
-```text
-~/.patchpaw/
-├── data/
-│   ├── state/owner__repo/  # PR 状态、暂停/关闭记录和相关方案
-│   └── outbox/             # 文件型发件辅助数据
-├── secrets/providers/      # 服务端模型凭据
-├── secrets/scm/            # GitLab API/Git HTTPS token slots
-├── secrets/scm-webhook/    # GitLab Webhook secret slots
-├── repos/<encoded-repo>.git/ # 每仓库一份共享 bare 对象库
-├── workspaces/<run-id>/     # 执行工作区（Git linked worktree）
-├── runs/<run-id>/           # trace、产物、验证证据和配置快照
-├── snapshots/              # GitHub/GitLab 事件快照
-├── logs/                   # 服务运行日志
-├── locks/                  # 运行/仓库等协调锁
-├── backups/                # 备份（PG 逻辑备份等）
-├── cache/                  # 缓存目录
-└── tmp/                    # 临时数据
-```
-
-> 权限说明：GitHub 评论交互与读写自动化已由旧版“协作者级别检查”升级为分层权限白名单（`blocked` / `lv0` / `lv1` / `lv2`，支持全局与仓库级覆盖，默认关闭陌生人 `lv0`）。部署或升级后，请在管理后台的权限页面将常用维护者加入白名单（如 `lv2`）。
-
-共享对象库避免“每个 PR 完整克隆一遍”的重复占用；正常结束会按生命周期处理工作区，暂停现场可保留，`/close` 可回收本 PR 的主要会话数据。**当前没有全局磁盘配额或完整自动保留期策略，不能保证数据永不增长**：共享 Git 对象、通信记录、日志、备份及未关闭会话仍需监控和维护。共享仓库的 fetch 会禁用自动 Git GC。不要在任务运行时手动删除数据库或 worktree；维护前先停服务并备份。
-
-## 常见问题
-
-| 现象 | 优先检查 |
-| --- | --- |
-| 启动失败 | Node 版本、必填配置、App ID 数字、PEM 路径/权限、端口占用 |
-| `frontend_not_built` | 在同一 checkout 执行 `npm run build` |
-| 登录来源不匹配 | 浏览器域名、PUBLIC_ORIGIN、代理 Host 一致；改配置后重启 |
-| Webhook 401 | GitHub 与本地 secret 一致、代理未改请求体 |
-| GitHub 403/404 | App 安装范围、权限批准、仓库名称、分支规则 |
-| 评论无反应 | slug、Issue comment 订阅、PR 普通新评论、作者身份、初始化和命令启用状态 |
-| Provider unavailable / 配置不完整 | 密钥、端点、模型及命令/对话绑定 |
-| 重启后数据消失 | 账号或 PATCHPAW_HOME 改变，检查实际目录 |
-
-## 维护与限制
-
-升级前停止服务并备份运行目录、`.env` 和 App 私钥，备份含敏感信息。更新后执行 `npm ci`、`npm run check`、`npm test`、`npm run build` 再启动。备份、恢复和迁移说明见 [运维文档](docs/OPERATIONS.md)，先阅读脚本参数再操作。
-
-本项目是单管理员自托管工具，不提供租户隔离或 OS 沙箱。模型结果需要人工审阅；平台 CI 通过也不表示所有目标项目工具链可运行。安全报告见 [SECURITY.md](SECURITY.md)，不要公开上传凭据、私有代码或未脱敏日志。许可证：[Apache-2.0](LICENSE)。
+| [部署与使用教程](docs/QUICKSTART.md) | 准备清单、GitHub App 注册、原生部署、HTTPS 反向代理、常用命令与自定义命令实战 |
+| [Docker 部署指南](docs/DOCKER.md) | Docker Compose 配置、镜像版本固定、工具链扩展与容器升级 |
+| [GitLab 接入教程](docs/GITLAB.md) | GitLab.com 与自托管实例的 Bot、PAT、Webhook 与 MR 交互配置（[English](docs/GITLAB.en.md)） |
+| [配置参考](docs/CONFIGURATION.md) | 环境变量、端口、数据目录与必填项说明（模板见 [.env.example](.env.example)） |
+| [GitHub App 说明](docs/GITHUB-APP.md) | GitHub App 权限模型与事件订阅补充说明 |
+| [运维说明](docs/OPERATIONS.md) | 备份、恢复、升级检查与 SQLite 到 PostgreSQL 数据迁移 |
+| [安全边界](docs/SECURITY-MODEL.md) | 信任边界、凭据保护与非 OS 沙箱限制 |
+| [平台支持](docs/PLATFORMS.md) | Linux、macOS、Docker 与 WSL2 平台支持矩阵 |
+| [贡献指南](CONTRIBUTING.md) | 开发流程、测试与代码提交规范 |
+
+---
+
+## 安全边界与许可
+
+PatchPaw 是单管理员自托管工具，会在隔离的 Git worktree 中执行仓库代码与模型生成的验证命令，**不提供多租户隔离或 OS 级沙箱**。请使用专用非 root 账号或在隔离主机/虚拟机中处理不可信仓库；所有模型产出与修复提交仍需人工审阅。
+
+安全漏洞报告请见 [SECURITY.md](SECURITY.md)（请勿在公开 Issue 中上传凭据、私钥或未脱敏日志）。本项目基于 [Apache-2.0](LICENSE) 许可证开源。
